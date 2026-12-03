@@ -1,0 +1,9 @@
+[parity p_code] sha=cde4b137eede toks=256 45.32 tok/s
+[parity p_math] sha=6feecbd7ac7e toks=256 51.43 tok/s
+[parity p_prose] sha=aac2f166b1c8 toks=256 30.42 tok/s
+[parity p_json] sha=f86df2b33e47 toks=256 42.65 tok/s
+[sampled T=0.7 code] 46.59 tok/s ttft=0.272s toks=512
+[tools] ok=True finish=tool_calls
+[vision 1-img] ok=True ttft=0.5585s ans='Red circle'
+[vision 2-img] ok=True ttft=0.6725s ans='Based on the images provided:\n\n* **Image 1:** Red circle\n* **Image 2:** Blue square'
+[vision 512x256] ok=True ans='Green, blue, red'

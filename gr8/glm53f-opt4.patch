@@ -1,0 +1,1061 @@
+diff --git a/engine/attn/flash_attn.cu b/engine/attn/flash_attn.cu
+index dc55c97..7166baf 100644
+--- a/engine/attn/flash_attn.cu
++++ b/engine/attn/flash_attn.cu
+@@ -1744,7 +1744,7 @@ __global__ void __launch_bounds__(512) sparse_mla_pf_v2(Input input,int start,co
+     using namespace nvcuda;
+     auto a=resolve(input);if(!a.active)return;
+     constexpr int N=32,T=512,LD=LAT+8,NT=MLA2_NT;
+-    const int row=blockIdx.x,r=start+row,t=threadIdx.x,w=t>>5,lane=t&31,g=lane>>2,tq=lane&3;
++    const int row=blockIdx.x,hbase=(int)blockIdx.y*H,r=start+row,t=threadIdx.x,w=t>>5,lane=t&31,g=lane>>2,tq=lane&3;
+     FOR_ROW(a,input,r);
+     extern __shared__ __align__(32) unsigned char sm[];
+     half* Q=(half*)sm;half* V=Q+H*LD;half* P=V+N*LD;half* Plo=P+H*N;
+@@ -1753,8 +1753,8 @@ __global__ void __launch_bounds__(512) sparse_mla_pf_v2(Input input,int start,co
+     const uint32_t q_s=(uint32_t)__cvta_generic_to_shared(Q),v_s=(uint32_t)__cvta_generic_to_shared(V),
+         p_s=(uint32_t)__cvta_generic_to_shared(P),pl_s=(uint32_t)__cvta_generic_to_shared(Plo);
+     for(int i=t;i<H*LAT/8;i+=T){
+-        const int h=i/(LAT/8),d=(i%(LAT/8))*8;
+-        *(int4*)(Q+h*LD+d)=h<a.heads?__ldg((const int4*)(qh+((int64_t)row*a.heads+h)*LAT+d)):make_int4(0,0,0,0);
++        const int h=i/(LAT/8),gh=hbase+h,d=(i%(LAT/8))*8;
++        *(int4*)(Q+h*LD+d)=gh<a.heads?__ldg((const int4*)(qh+((int64_t)row*a.heads+gh)*LAT+d)):make_int4(0,0,0,0);
+     }
+     if(t<H){M[t]=-INFINITY;L[t]=0.f;}
+     // idx -> KV row index (or -1), once. Same validity test and page lookup as kv_at.
+@@ -1859,18 +1859,18 @@ __global__ void __launch_bounds__(512) sparse_mla_pf_v2(Input input,int start,co
+         __syncthreads();                                  // V, P free
+         cur=nxt;
+     }
+-    if(t<a.heads&&L[t]==0)error(a,16);
++    if(t<H&&(hbase+t)<a.heads&&L[t]==0)error(a,16);
+     if(H==32 || w<H/2){
+-        const int mb=w>>3,dw=(w&7)*64,h0=mb*16+g,h1=h0+8;
++        const int mb=w>>3,dw=(w&7)*64,h0=mb*16+g,h1=h0+8,gh0=hbase+h0,gh1=hbase+h1;
+         const float L0=L[h0],L1=L[h1];
+         #pragma unroll
+         for(int j=0;j<8;j++){
+             const int d=dw+j*8+2*tq;
+             #pragma unroll
+             for(int x=0;x<4;x++)out[j][x]=fmaf(outlo[j][x],1.f/2048.f,out[j][x]);
+-            if(h0<a.heads)*(half2*)(ctxh+((int64_t)row*a.heads+h0)*LAT+d)=
++            if(gh0<a.heads)*(half2*)(ctxh+((int64_t)row*a.heads+gh0)*LAT+d)=
+                 __floats2half2_rn(L0>0?out[j][0]/L0:0.f,L0>0?out[j][1]/L0:0.f);
+-            if(h1<a.heads)*(half2*)(ctxh+((int64_t)row*a.heads+h1)*LAT+d)=
++            if(gh1<a.heads)*(half2*)(ctxh+((int64_t)row*a.heads+gh1)*LAT+d)=
+                 __floats2half2_rn(L1>0?out[j][2]/L1:0.f,L1>0?out[j][3]/L1:0.f);
+         }
+     }
+@@ -1906,7 +1906,9 @@ static size_t scratch_layout(G6AttnPrefillScratch& w,void* base){
+     w.qh=(half*)take(R*H*LAT*2);
+     w.ctxh=(half*)take(R*H*LAT*2);
+     w.ps=(float*)take(R*w.tstride*4);
+-    w.prob=(float*)take(R*H*TOP*4);
++    const bool skip_prob = knob::glm53f_pf_sparse_mla() &&
++        (H<=32 || (H%32==0 && knob::glm53f_pf_sparse_mla_v2().value_or(knob::glm53f_pf_sparse_mla_512())));
++    w.prob=skip_prob?nullptr:(float*)take(R*H*TOP*4);
+     w.indices=(int*)take(M*TOP*4);
+     w.output=(half*)take(M*H*VD*2);
+     if(w.pstride>KP_TILE)for(int k=0;k<2;k++){w.cs[k]=(float*)take(R*g6kv::TOP_POOLS*4);w.ci[k]=(int*)take(R*g6kv::TOP_POOLS*4);}
+@@ -2009,11 +2011,11 @@ static int flash_prefill_run(G6AttnPrefill* p,G6AttnBinding* b,const G6AttnStep*
+     fa::append(a,a,stream);
+     const int pstride=fa::pool_stride(a.context);
+     const int kp_tc=int(knob::glm53f_pf_kp_tc());
+-    const bool fused_mla=knob::glm53f_pf_sparse_mla()&&a.heads<=32;
++    const bool v2_on=knob::glm53f_pf_sparse_mla_v2().value_or(knob::glm53f_pf_sparse_mla_512());
++    const bool fused_mla=knob::glm53f_pf_sparse_mla()&&(a.heads<=32||(v2_on&&a.heads%32==0));
+     const bool fused_mla512=fused_mla&&knob::glm53f_pf_sparse_mla_512();
+-    // V2 defaults on only with sparse MLA + _512 and heads<=32. Explicit _V2=0 restores _512;
+-    // explicit _V2=1 retains the original opt-in outside _512 (still within sparse MLA).
+-    const bool fused_mla_v2=fused_mla&&knob::glm53f_pf_sparse_mla_v2().value_or(fused_mla512);
++    // V2 defaults on with sparse MLA + _512 (including H=64 TP=1 via blockIdx.y head groups of 32).
++    const bool fused_mla_v2=fused_mla&&(a.heads>32||v2_on);
+     // Separate exact H16c arm. Unset keeps the existing H32 V2 instruction path.
+     const bool fused_mla_h16c=fused_mla_v2&&a.heads<=16&&knob::glm53f_pf_sparse_mla_h16c();
+     if(fused_mla){
+@@ -2078,7 +2080,7 @@ static int flash_prefill_run(G6AttnPrefill* p,G6AttnBinding* b,const G6AttnStep*
+         if(fused_mla){
+             if(fused_mla_v2){
+                 if(fused_mla_h16c)fa_pf::sparse_mla_pf_v2<G6Attn,16><<<n,512,fa_pf::MLA2_SMEM_H16,stream>>>(a,start,w->qh,w->ctxh);
+-                else fa_pf::sparse_mla_pf_v2<<<n,512,fa_pf::MLA2_SMEM,stream>>>(a,start,w->qh,w->ctxh);
++                else fa_pf::sparse_mla_pf_v2<<<dim3(n,(a.heads+31)/32),512,fa_pf::MLA2_SMEM,stream>>>(a,start,w->qh,w->ctxh);
+             }
+             else if(fused_mla512)fa_pf::sparse_mla_pf_512<<<n,512,fa_pf::MLA_SMEM,stream>>>(a,start,w->qh,w->ctxh);
+             else fa_pf::sparse_mla_pf<<<n,256,fa_pf::MLA_SMEM,stream>>>(a,start,w->qh,w->ctxh);
+diff --git a/engine/kda/kda.cuh b/engine/kda/kda.cuh
+index 2055754..f702a2c 100644
+--- a/engine/kda/kda.cuh
++++ b/engine/kda/kda.cuh
+@@ -141,7 +141,7 @@ template <class FindT> inline const char* bind_kda(KdaLayer& w, int l, const Fin
+         i8_bind(A + "k_proj.weight.i8.gv", dl / 16, HID, w.k_i8, w.qkv_i8_codec[1]);
+         i8_bind(A + "v_proj.weight.i8.gv", dl / 16, HID, w.v_i8, w.qkv_i8_codec[2]);
+     }
+-    else
++    else if (!knob::glm53f_kda_mx() || !find(A + "q_proj.weight.mx.codes").p)
+     {
+         const uint8_t* q = static_cast<const uint8_t*>(get(A + "q_proj.weight.gv", {D / 16, G, 512}));
+         const uint8_t* k = static_cast<const uint8_t*>(get(A + "k_proj.weight.gv", {D / 16, G, 512}));
+diff --git a/engine/kernels/head2.cuh b/engine/kernels/head2.cuh
+index b9a35a1..15a280b 100644
+--- a/engine/kernels/head2.cuh
++++ b/engine/kernels/head2.cuh
+@@ -45,20 +45,23 @@ inline size_t bytes(int vn) { return code_bytes(vn) + scale_bytes(vn); }
+ 
+ // ------------------------------------------------------------------------------------------- boot conversion
+ // mx [vn/16][NG][528] -> codes [vn][NCH] uint4, scales [vn][NCH] half2; one thread per (row, chunk); grid ceil(vn*NCH/256)
+-__global__ void __launch_bounds__(256) k_mx_to_i2(const uint8_t* __restrict__ mx, uint4* __restrict__ codes, __half2* __restrict__ scales, int vn)
++__global__ void __launch_bounds__(256) k_mx_to_i2(const uint8_t* __restrict__ mx, uint4* __restrict__ codes, __half2* __restrict__ scales, int vn,
++                                                  const float* __restrict__ row_scale = nullptr)
+ {
+     const long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+     if (id >= (long long)vn * NCH) return;
+     const int row = (int)(id / NCH), c = (int)(id % NCH);
+     const int tile = row >> 4, r = row & 7, hi = (row >> 3) & 1;
++    const int gr_stride = row_scale ? 512 : head_i4::MXGR;
++    const float rsc = row_scale ? row_scale[row] : 0.f;
+     uint32_t w[4] = {0u, 0u, 0u, 0u};
+     __half s16[2];
+     #pragma unroll
+     for (int gg = 0; gg < 2; ++gg)
+     {
+         const int g = 2 * c + gg;
+-        const uint8_t* src = mx + ((size_t)tile * NG + g) * head_i4::MXGR;
+-        const float sc = head_i4::e8m0_val(src[512 + 2 * r + hi]);
++        const uint8_t* src = mx + ((size_t)tile * NG + g) * gr_stride;
++        const float sc = row_scale ? rsc : head_i4::e8m0_val(src[512 + 2 * r + hi]);
+         float v[32];
+         float amax = 0.f;
+         #pragma unroll
+@@ -81,10 +84,10 @@ __global__ void __launch_bounds__(256) k_mx_to_i2(const uint8_t* __restrict__ mx
+     codes[id] = make_uint4(w[0], w[1], w[2], w[3]);
+     scales[id] = __halves2half2(s16[0], s16[1]);
+ }
+-inline void convert(const uint8_t* mx, uint4* codes, __half2* scales, int vn, cudaStream_t st)
++inline void convert(const uint8_t* mx, uint4* codes, __half2* scales, int vn, cudaStream_t st, const float* row_scale = nullptr)
+ {
+     const long long n = (long long)vn * NCH;
+-    k_mx_to_i2<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(mx, codes, scales, vn);
++    k_mx_to_i2<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(mx, codes, scales, vn, row_scale);
+ }
+ 
+ // ------------------------------------------------------------------------------------------- 1. screen GEMV
+@@ -106,12 +109,13 @@ __global__ void __launch_bounds__(256) k_screen(const uint4* __restrict__ codes,
+     }
+     __syncthreads();
+     const __half2 off = __float2half2_rn(1027.f);
++    constexpr int NS = K / 2048;
+     for (int v = blockIdx.x * 8 + w; v < vn; v += gridDim.x * 8)
+     {
+-        uint4 cw[3];
+-        __half2 sc[3];
++        uint4 cw[NS];
++        __half2 sc[NS];
+         #pragma unroll
+-        for (int j = 0; j < 3; ++j)
++        for (int j = 0; j < NS; ++j)
+         {
+             cw[j] = __ldcs(codes + (size_t)v * NCH + 32 * j + l);         // streamed once per pass
+             sc[j] = __ldcs(scales + (size_t)v * NCH + 32 * j + l);
+@@ -120,7 +124,7 @@ __global__ void __launch_bounds__(256) k_screen(const uint4* __restrict__ codes,
+         #pragma unroll
+         for (int m = 0; m < M; ++m) acc[m] = 0.f;
+         #pragma unroll
+-        for (int j = 0; j < 3; ++j)
++        for (int j = 0; j < NS; ++j)
+         {
+             const int c = 32 * j + l;
+             const uint32_t wd[4] = {cw[j].x, cw[j].y, cw[j].z, cw[j].w};
+@@ -299,17 +303,20 @@ __global__ void __launch_bounds__(1024) k_screen_top(const float* __restrict__ y
+ // times the group's E8M0 scale; lanes in group order, then an xor tree. The logit goes over the screen's in y and into
+ // cl[m][j].
+ __global__ void __launch_bounds__(256) k_rescore(const uint8_t* __restrict__ mx, const __half* __restrict__ x, int ldx, const int* __restrict__ cand,
+-                                                 float* __restrict__ y, int ldy, float* __restrict__ cl)
++                                                 float* __restrict__ y, int ldy, float* __restrict__ cl,
++                                                 const float* __restrict__ row_scale = nullptr)
+ {
+     const int m = blockIdx.x, j = blockIdx.y * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
+     const int v = cand[(size_t)m * SL + j];
+     const int tile = v >> 4, r = v & 7, hi = (v >> 3) & 1;
++    const int gr_stride = row_scale ? 512 : head_i4::MXGR;
++    const float rsc = row_scale ? row_scale[v] : 0.f;
+     const __half* xr = x + (size_t)m * ldx;
+     float acc = 0.f;
+     for (int g = l; g < NG; g += 32)
+     {
+-        const uint8_t* src = mx + ((size_t)tile * NG + g) * head_i4::MXGR;
+-        const float sc = head_i4::e8m0_val(src[512 + 2 * r + hi]);
++        const uint8_t* src = mx + ((size_t)tile * NG + g) * gr_stride;
++        const float sc = row_scale ? rsc : head_i4::e8m0_val(src[512 + 2 * r + hi]);
+         float d = 0.f;
+         #pragma unroll
+         for (int h = 0; h < 2; ++h)
+@@ -525,7 +532,8 @@ struct Bufs
+ {
+     const uint4* codes = nullptr;
+     const __half2* scales = nullptr;
+-    const uint8_t* mx = nullptr;      // the MXFP8 head records of the slice (the target's)
++    const uint8_t* mx = nullptr;      // the MXFP8 (528B) or FP8R (512B + row_scale) head records of the slice
++    const float* row_scale = nullptr; // non-null for FP8R (G.lm_head.r8.gv + G.lm_head.scale)
+     int* cand = nullptr;              // [MXM][SL]
+     float* cl = nullptr;              // [MXM][SL]
+ };
+@@ -533,6 +541,6 @@ inline void launch_front(const Bufs& b, const __half* x, int ldx, float* y, int
+ {
+     launch_screen(b.codes, b.scales, x, ldx, y, ldy, vn, M, st);
+     k_screen_top<<<M, 1024, 0, st>>>(y, ldy, vn, b.cand);
+-    k_rescore<<<dim3(M, SL / 8), 256, 0, st>>>(b.mx, x, ldx, b.cand, y, ldy, b.cl);
++    k_rescore<<<dim3(M, SL / 8), 256, 0, st>>>(b.mx, x, ldx, b.cand, y, ldy, b.cl, b.row_scale);
+ }
+ }   // namespace head2
+diff --git a/engine/kernels/head_i4.cuh b/engine/kernels/head_i4.cuh
+index d673219..4066bd4 100644
+--- a/engine/kernels/head_i4.cuh
++++ b/engine/kernels/head_i4.cuh
+@@ -29,17 +29,19 @@ __device__ __forceinline__ float e4m3_val(uint32_t b)
+ }
+ __device__ __forceinline__ float e8m0_val(uint32_t code) { return __uint_as_float(code ? code << 23 : 0x00400000u); }
+ 
+-// mx [tiles][ng][528] -> i4 [tiles][ng][288]; grid ceil(tiles * ng * 16 / 256), block 256
+-__global__ void __launch_bounds__(256) k_mx_to_i4(const uint8_t* __restrict__ mx, uint8_t* __restrict__ i4, int tiles, int ng)
++// mx [tiles][ng][528] (row_scale == nullptr) or r8 [tiles][ng][512] + row_scale[tiles*16] -> i4 [tiles][ng][288]
++__global__ void __launch_bounds__(256) k_mx_to_i4(const uint8_t* __restrict__ mx, uint8_t* __restrict__ i4, int tiles, int ng,
++                                                  const float* __restrict__ row_scale = nullptr)
+ {
+     const long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+     if (id >= (long long)tiles * ng * 16) return;
+     const int row = (int)(id & 15);
+     const long long grp = id >> 4;                // tile * ng + group
+-    const uint8_t* src = mx + grp * MXGR;
++    const int gr_stride = row_scale ? 512 : MXGR;
++    const uint8_t* src = mx + grp * gr_stride;
+     uint8_t* dst = i4 + grp * I4GR;
+     const int r = row & 7, hi = row >> 3;
+-    const float sc = e8m0_val(src[512 + 2 * r + hi]);
++    const float sc = row_scale ? row_scale[(int)(grp / ng) * 16 + row] : e8m0_val(src[512 + 2 * r + hi]);
+     float v[32];
+     float amax = 0.f;
+     #pragma unroll
+@@ -67,9 +69,9 @@ __global__ void __launch_bounds__(256) k_mx_to_i4(const uint8_t* __restrict__ mx
+ }
+ 
+ inline size_t bytes(long long tiles, int ng) { return (size_t)tiles * ng * I4GR; }
+-inline void launch(const uint8_t* mx, uint8_t* i4, int tiles, int ng, cudaStream_t st)
++inline void launch(const uint8_t* mx, uint8_t* i4, int tiles, int ng, cudaStream_t st, const float* row_scale = nullptr)
+ {
+     const long long n = (long long)tiles * ng * 16;
+-    k_mx_to_i4<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(mx, i4, tiles, ng);
++    k_mx_to_i4<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(mx, i4, tiles, ng, row_scale);
+ }
+ }   // namespace head_i4
+diff --git a/engine/loader-rs/src/flash.rs b/engine/loader-rs/src/flash.rs
+index 182c64f..c5039c2 100644
+--- a/engine/loader-rs/src/flash.rs
++++ b/engine/loader-rs/src/flash.rs
+@@ -161,6 +161,11 @@ fn kda_bf16(p: &mut Planner, l: usize, label: String, f: &Arc<StFile>, local: &s
+                 let (c, s) = Matrix::open(&f2, &local2)?.mxfp8(&rows)?;
+                 Ok(vec![c, s])
+             });
++            // When GR8_GLM53F_KDA_MX != 0 (default ON), decode builds MXFP8 mxgv from .mx.codes/.mx.scales
++            // and never reads the BF16 .gv copy (6.84 GB at TP=1). Skip generating it unless GR8_GLM53F_KDA_MX=0.
++            if std::env::var("GR8_GLM53F_KDA_MX").as_deref() != Ok("0") {
++                return Ok(());
++            }
+         }
+         let gv = format!("{label}.gv");
+         p.gen(gv.clone(), vec![(gv, "u8", vec![(o / 16) as i64, (k / 16) as i64, 512])], move || {
+diff --git a/engine/mhc/mhc.cuh b/engine/mhc/mhc.cuh
+index c9194b0..99345d7 100644
+--- a/engine/mhc/mhc.cuh
++++ b/engine/mhc/mhc.cuh
+@@ -641,6 +641,157 @@ __global__ void __launch_bounds__(THREADS, 1) k_mhc_out_inv_prepare_pk(
+ // CTAs share an SM, so the DRAM phase of one row overlaps the L2/FMA phase of another. f16 / bf16: optional
+ // fragment tables (bind::Xfrag layout, rows 0..M) of the normalized rows, as k_mhc_fragments would build them.
+ // out2 / normalized2 (optional): a second copy of the out / normalized rows, e.g. straight into a fabric send slot.
++// Zero-re-read R=2 variant of k_mhc_out_inv_prepare_rr (bit-identical):
++// Row 0 stays in registers (v0[64]), row 1 in 64 KB dynamic SMEM (sm_v[64][256]); b.streams uses streaming
++// __ldcs/__stcs so the 768 KB packed fn stays hot in L2 and b.streams is never re-read in Loop 2 or Loop 3.
++template<class Block, int MINB = 1>
++__global__ void __launch_bounds__(THREADS, MINB) k_mhc_out_inv_prepare_rr_fast2(
++    Buffers b, Block block, Weights w, const uint4* __restrict__ fnp, int M, float eps,
++    __half* out, float* normalized=nullptr, unsigned* f16=nullptr, unsigned* bf16=nullptr,
++    __half* out2=nullptr, float* normalized2=nullptr, int fm0=0, int fM=0) {
++    extern __shared__ float sm_v[];   // [64][THREADS] = 65536 B for row 1
++    __shared__ float sh_sums[2][24][8];
++    __shared__ float sh_mix[2][24];
++    __shared__ float sh_pre[2][4];
++    const int m0 = blockIdx.x * 2;
++    const int rr = M - m0 < 2 ? M - m0 : 2;
++    const unsigned long long step = block.init();
++    block.wait(step);
++    float inv[2] = {0.f, 0.f};
++    float v0[64];
++    #pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        if (r >= rr) break;
++        const int m = m0 + r;
++        float comb[16], post[4];
++        #pragma unroll
++        for (int k = 0; k < 16; ++k) comb[k] = b.comb[m * 16 + k];
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) post[i] = b.post[m * 4 + i];
++        float* __restrict__ streams = b.streams + (size_t)m * 4 * 4096;
++        float sq = 0.f;
++        #pragma unroll
++        for (int idx = 0; idx < 16; ++idx) {
++            const int h = threadIdx.x + idx * THREADS;
++            float old[4];
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) old[j] = __ldcs(streams + j * 4096 + h);
++            const float y = block((size_t)m * 4096 + h);
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float mix = 0.f;
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) mix += comb[j * 4 + i] * old[j];
++                const float v = narrow(b, post[i] * y + mix);
++                __stcs(streams + i * 4096 + h, v);
++                if (r == 0) v0[i * 16 + idx] = v;
++                else sm_v[(i * 16 + idx) * THREADS + threadIdx.x] = v;
++                sq += v * v;
++            }
++        }
++        inv[r] = rsqrtf(sum_block(sq) / (4 * 4096) + eps);
++        if (!threadIdx.x) b.inv[m] = inv[r];
++    }
++    float sum[2][24];
++    #pragma unroll
++    for (int r = 0; r < 2; ++r)
++        #pragma unroll
++        for (int c = 0; c < 24; ++c) sum[r][c] = 0.f;
++    const uint4* __restrict__ fp = fnp + threadIdx.x;
++    constexpr int UNR = MHC_RR_UNROLL;
++    #pragma unroll UNR
++    for (int k = 0; k < 64; ++k) {
++        const float si0 = v0[k] * inv[0];
++        const float si1 = (1 < rr) ? sm_v[k * THREADS + threadIdx.x] * inv[1] : 0.f;
++        #pragma unroll
++        for (int pass = 0; pass < 3; ++pass) {
++            const uint4 q = __ldg(fp + (pass * 64 + k) * THREADS);
++            const unsigned u[4] = {q.x, q.y, q.z, q.w};
++            float f[8];
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) { f[2 * e] = __uint_as_float(u[e] << 16); f[2 * e + 1] = __uint_as_float(u[e] & 0xffff0000u); }
++            #pragma unroll
++            for (int c = 0; c < 8; ++c) {
++                sum[0][pass * 8 + c] += si0 * f[c];
++                sum[1][pass * 8 + c] += si1 * f[c];
++            }
++        }
++    }
++    #pragma unroll
++    for (int r = 0; r < 2; ++r)
++        #pragma unroll
++        for (int c = 0; c < 24; ++c) {
++            float v = sum[r][c];
++            for (int d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffffu, v, d);
++            if (!(threadIdx.x & 31)) sh_sums[r][c][threadIdx.x >> 5] = v;
++        }
++    __syncthreads();
++    {
++        const int wc = threadIdx.x >> 5, lane = threadIdx.x & 31;
++        #pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            if (r >= rr) break;
++            #pragma unroll
++            for (int pass = 0; pass < 3; ++pass) {
++                const int c = pass * 8 + wc;
++                float v = lane < 8 ? sh_sums[r][c][lane] : 0.f;
++                for (int d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffffu, v, d);
++                if (!lane) {
++                    sh_mix[r][c] = v;
++                    b.mix[(m0 + r) * 24 + c] = v;
++                }
++            }
++        }
++    }
++    __syncthreads();
++    #pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        if (r >= rr) break;
++        const int m = m0 + r;
++        coefficients_warp(sh_mix[r], w.base, w.scale, b.pre + 4 * m, b.post + 4 * m, b.comb + 16 * m, sh_pre[r]);
++    }
++    __syncthreads();
++    #pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        if (r >= rr) break;
++        const int m = m0 + r;
++        const float p0 = sh_pre[r][0], p1 = sh_pre[r][1], p2 = sh_pre[r][2], p3 = sh_pre[r][3];
++        float csq = 0.f;
++        float rv[16];
++        #pragma unroll
++        for (int idx = 0; idx < 16; ++idx) {
++            float val = 0.f;
++            if (r == 0) {
++                val += p0 * v0[idx];
++                val += p1 * v0[16 + idx];
++                val += p2 * v0[32 + idx];
++                val += p3 * v0[48 + idx];
++            } else {
++                val += p0 * sm_v[idx * THREADS + threadIdx.x];
++                val += p1 * sm_v[(16 + idx) * THREADS + threadIdx.x];
++                val += p2 * sm_v[(32 + idx) * THREADS + threadIdx.x];
++                val += p3 * sm_v[(48 + idx) * THREADS + threadIdx.x];
++            }
++            rv[idx] = val;
++            csq += val * val;
++        }
++        const float rinv = rsqrtf(sum_block(csq) / 4096 + eps);
++        #pragma unroll
++        for (int idx = 0; idx < 16; ++idx) {
++            const int h = threadIdx.x + idx * THREADS;
++            const float val = rv[idx] * rinv * __bfloat162float(__ldg(w.norm + h));
++            if (out) out[(size_t)m * 4096 + h] = __float2half_rn(val);
++            if (normalized) normalized[(size_t)m * 4096 + h] = val;
++            if (out2) out2[(size_t)m * 4096 + h] = __float2half_rn(val);
++            if (normalized2) normalized2[(size_t)m * 4096 + h] = val;
++            if (f16 || bf16) {
++                const float b_val = __shfl_xor_sync(0xffffffffu, val, 1);
++                if (!(threadIdx.x & 1)) write_frag_pair(m + fm0, fM ? fM : M, 4096, h, val, b_val, f16, bf16);
++            }
++        }
++    }
++}
++
+ template<class Block, int R, int MINB>
+ __global__ void __launch_bounds__(THREADS, MINB) k_mhc_out_inv_prepare_rr(
+     Buffers b, Block block, Weights w, const uint4* __restrict__ fnp, int M, float eps,
+diff --git a/engine/runtime/dflash.cuh b/engine/runtime/dflash.cuh
+index 76d1060..cb896e9 100644
+--- a/engine/runtime/dflash.cuh
++++ b/engine/runtime/dflash.cuh
+@@ -1043,10 +1043,13 @@ inline void dfl_head_i4(Dfl& D, const uint8_t* rec, int tpc, int ks)
+ // while keeping a private 4 KB cand/cl workspace for parallel-stream safety. Drafts only: target verification is unchanged.
+ inline void dfl_head2(Dfl& D, const Model& main, const head2::Bufs* shared, cudaStream_t st)
+ {
+-    if constexpr (HID != 6144) die("GR8_DFL_HEAD2=1 requires HID == 6144");
++    if constexpr (HID % 2048 != 0) die("GR8_DFL_HEAD2=1 requires HID % 2048 == 0");
+     const bind::Tensor& mx = main.head_t.lm_head;
+-    if (!mx.p || mx.nd != 3 || mx.shape[0] * 16 != D.vn || mx.shape[1] != HID / 32 || mx.shape[2] != head_i4::MXGR)
+-        die("GR8_DFL_HEAD2: G.lm_head.mx.gv is not this rank's [vn/16][192][528] MXFP8 slice");
++    const bool is_mx = mx.p && mx.nd == 3 && mx.shape[0] * 16 == D.vn && mx.shape[1] == HID / 32 && mx.shape[2] == head_i4::MXGR;
++    const bool is_r8 = mx.p && mx.nd == 3 && mx.shape[0] * 16 == D.vn && mx.shape[1] == HID / 32 && mx.shape[2] == 512 && main.head_t.lm_head_scale.p;
++    if (!is_mx && !is_r8)
++        die("GR8_DFL_HEAD2: lm_head is not this rank's MXFP8 [vn/16][HID/32][528] or FP8R [vn/16][HID/32][512] slice");
++    const float* rsc = is_r8 ? static_cast<const float*>(main.head_t.lm_head_scale.p) : nullptr;
+     if (const char* e = head2::init()) die(std::string("GR8_DFL_HEAD2: ") + e);
+     const bool reused = shared && shared->codes && shared->scales && shared->mx;
+     if (reused)
+@@ -1054,16 +1057,18 @@ inline void dfl_head2(Dfl& D, const Model& main, const head2::Bufs* shared, cuda
+         D.dh2.codes = shared->codes;
+         D.dh2.scales = shared->scales;
+         D.dh2.mx = shared->mx;
++        D.dh2.row_scale = shared->row_scale;
+     }
+     else
+     {
+         uint4* codes = dmalloc<uint4>(head2::code_bytes(D.vn) / 16);
+         __half2* scales = dmalloc<__half2>(head2::scale_bytes(D.vn) / 4);
+-        head2::convert(static_cast<const uint8_t*>(mx.p), codes, scales, D.vn, st);
++        head2::convert(static_cast<const uint8_t*>(mx.p), codes, scales, D.vn, st, rsc);
+         G6RT_CK(cudaGetLastError());
+         D.dh2.codes = codes;
+         D.dh2.scales = scales;
+         D.dh2.mx = static_cast<const uint8_t*>(mx.p);
++        D.dh2.row_scale = rsc;
+     }
+     D.dh2.cand = dmalloc<int>((size_t)head2::MXM * head2::SL);
+     D.dh2.cl = dmalloc<float>((size_t)head2::MXM * head2::SL);
+diff --git a/engine/runtime/flash_dsa.cuh b/engine/runtime/flash_dsa.cuh
+index 69cc471..05b4ac6 100644
+--- a/engine/runtime/flash_dsa.cuh
++++ b/engine/runtime/flash_dsa.cuh
+@@ -89,7 +89,8 @@ inline void bind_dsa_layer(Model& m, int i, const Find& find, int capacity, cuda
+         if (const char* e = make_dsa(m, i, M, find, y.L[M]))
+             die("rank " + std::to_string(m.rank) + " layer " + std::to_string(y.l) + ": " + e);
+ #ifdef DEC_SLOT
+-        bind::set_slots(y.L[M], make_flash_slot(m, 2 * i), make_flash_slot(m, 2 * i + 1));
++        if constexpr (g6nr::NR > 1)
++            bind::set_slots(y.L[M], make_flash_slot(m, 2 * i), make_flash_slot(m, 2 * i + 1));
+ #endif
+         y.built[M] = true;
+     }
+@@ -502,11 +503,13 @@ inline void launch_dsa_block(Model& m, int i, int M, int context, cudaStream_t s
+     bind::launch(b.xf_attn, st);
+     bind::launch_o_proj(b, st);
+     dmark(DP_DSA_OPROJ, st);
++    if constexpr (g6nr::NR > 1) {
+ #ifdef DEC_SLOT
+-    slot_publish(m, 2 * i, st);
++        slot_publish(m, 2 * i, st);
+ #else
+-    put_publish(m, m.sc.part[0], 2 * i, M, st);
++        put_publish(m, m.sc.part[0], 2 * i, M, st);
+ #endif
++    }
+     dmark(DP_OPROJ, st);
+ }
+ 
+diff --git a/engine/runtime/flash_prefill.cuh b/engine/runtime/flash_prefill.cuh
+index 9b06549..c2b8908 100644
+--- a/engine/runtime/flash_prefill.cuh
++++ b/engine/runtime/flash_prefill.cuh
+@@ -371,7 +371,7 @@ inline void build_flash_prefill(Model& m, FlashPrefill& P, int MP, const g6::Fab
+                 P.fnp.push_back(q);
+             }
+     if (pf_mhc_stage() && g6nr::NR == 2) P.peer_dev = dmalloc<__nv_bfloat16>((size_t)MP * HID);
+-    if (const int mode = pf_stage_async_mode())   // mode 2: asked for, run it or stop, never fall back to the OFF path unannounced
++    if (const int mode = g6nr::NR > 1 ? pf_stage_async_mode() : 0)   // NR=1 has 0 peers; never stage
+     {
+         const char* no = !pf_mhc_stage() ? "GR8_GLM53F_PF_MHC_STAGE=0" : pf_fuse_level() < 1 ? "GR8_GLM53F_PF_MHC_FUSE < 1"
+                        : pf_xtrace_env() ? "GR8_GLM53F_PF_XTRACE=1 (the stamps need one stream)"
+@@ -866,6 +866,7 @@ inline void pf_stage_issue(FlashPrefill& P, int c, int M, cudaStream_t st)
+ inline void pf_sp_issue(FlashPrefill& P, int c, int M, cudaStream_t st, bool x16 = false);
+ inline void pf_put_flash(FlashPrefill& P, int c, int M, cudaStream_t st)
+ {
++    if constexpr (g6nr::NR == 1) return;
+     if (pf_sp())
+     {
+         if (c == 1 && P.fin_own) k_publish<<<1, 32, 0, st>>>(P.f, P.stepp, 2, P.tickets + 2);        // GR8_GLM53F_PF_SP_FIND
+@@ -912,10 +913,27 @@ inline bool pf_consume_launch(Model& m, FlashPrefill& P, const PfView& V, int i,
+             {
+                 unsigned* f16 = frag ? (V.sp ? V.f16 : pf_attn_f16(P)) : nullptr;
+                 unsigned* bf16 = frag ? (V.sp ? V.bf16 : pf_attn_bf16(P)) : nullptr;
+-                flash_mhc::k_mhc_out_inv_prepare_rr<Blk, PF_MHC_RR_R, 1><<<(M + PF_MHC_RR_R - 1) / PF_MHC_RR_R, flash_mhc::THREADS, 0, st>>>(
+-                    flash_mhc::side(V.mhc, c), blk, w, P.fnp[wl * 2 + wh], M, geom::RMS_EPS_FLASH, c == 0 ? V.x2 : V.x,
+-                    c == 0 ? V.xn2 : frag ? nullptr : V.xn, f16, bf16, V.agd_x, V.agd_xn, frag && V.sp ? V.m0 : 0,
+-                    frag && V.sp ? V.M : 0);
++                if constexpr (PF_MHC_RR_R == 2)
++                {
++                    static const cudaError_t attr_e = cudaFuncSetAttribute(
++                        flash_mhc::k_mhc_out_inv_prepare_rr_fast2<Blk, 1>,
++                        cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
++                    if (attr_e == cudaSuccess)
++                        flash_mhc::k_mhc_out_inv_prepare_rr_fast2<Blk, 1><<<(M + 1) / 2, flash_mhc::THREADS, 65536, st>>>(
++                            flash_mhc::side(V.mhc, c), blk, w, P.fnp[wl * 2 + wh], M, geom::RMS_EPS_FLASH, c == 0 ? V.x2 : V.x,
++                            c == 0 ? V.xn2 : frag ? nullptr : V.xn, f16, bf16, V.agd_x, V.agd_xn, frag && V.sp ? V.m0 : 0,
++                            frag && V.sp ? V.M : 0);
++                    else
++                        flash_mhc::k_mhc_out_inv_prepare_rr<Blk, PF_MHC_RR_R, 1><<<(M + PF_MHC_RR_R - 1) / PF_MHC_RR_R, flash_mhc::THREADS, 0, st>>>(
++                            flash_mhc::side(V.mhc, c), blk, w, P.fnp[wl * 2 + wh], M, geom::RMS_EPS_FLASH, c == 0 ? V.x2 : V.x,
++                            c == 0 ? V.xn2 : frag ? nullptr : V.xn, f16, bf16, V.agd_x, V.agd_xn, frag && V.sp ? V.m0 : 0,
++                            frag && V.sp ? V.M : 0);
++                }
++                else
++                    flash_mhc::k_mhc_out_inv_prepare_rr<Blk, PF_MHC_RR_R, 1><<<(M + PF_MHC_RR_R - 1) / PF_MHC_RR_R, flash_mhc::THREADS, 0, st>>>(
++                        flash_mhc::side(V.mhc, c), blk, w, P.fnp[wl * 2 + wh], M, geom::RMS_EPS_FLASH, c == 0 ? V.x2 : V.x,
++                        c == 0 ? V.xn2 : frag ? nullptr : V.xn, f16, bf16, V.agd_x, V.agd_xn, frag && V.sp ? V.m0 : 0,
++                        frag && V.sp ? V.M : 0);
+                 agd = V.agd_x || V.agd_xn;
+             }
+             else if (!P.fnp.empty())   // packed fn, 2 rows per CTA: bit-identical to k_mhc_out_inv_prepare
+@@ -1129,6 +1147,13 @@ inline void pf_sp_gather(FlashPrefill& P, int c, int M, cudaStream_t st, bool x1
+ // input (c = 0: mHC(hc_ffn) of layer i; c = 1: mHC(hc_attn) of layer i + 1, or the final norm rows after the last layer)
+ inline void pf_consume_flash(Model& m, FlashPrefill& P, int i, int c, int M, cudaStream_t st)
+ {
++    if constexpr (g6nr::NR == 1)
++    {
++        MhcFabricBlock blk{P.f, P.stepp, c, 0, P.part[c]};
++        blk.pxt = P.pxt;
++        pf_consume_launch(m, P, pf_view(P), i, c, M, st, blk, 0);
++        return;
++    }
+     if (pf_sp())
+     {
+         pf_sp_own(m, P, i, c, M, st);
+diff --git a/engine/runtime/flash_step.cuh b/engine/runtime/flash_step.cuh
+index 38ac1d3..0846cfb 100644
+--- a/engine/runtime/flash_step.cuh
++++ b/engine/runtime/flash_step.cuh
+@@ -177,9 +177,11 @@ inline void prepare_flash(Model& m,int M,cudaStream_t st) {
+             if(const char* e=flash_mlp::make(y.flash_mlp_w,M,m.xn2,m.sc.part[1],m.plan,m.flash_mlp_sc,m.sc,y.flash_mlp[M],-1,m.x2)) die(e);
+             y.flash_mlp[M].topk=m.flash_draft ? geom::TOPK : (int)knob::moe_topk();   // GR8_MOE_TOPK: main model only, the drafter keeps the model's top-k
+ #ifdef DEC_SLOT
+-            const dslot::Slot mlp_slot=make_flash_slot(m,2*i+1);
+-            y.flash_mlp[M].k1.a.slot=mlp_slot;
+-            y.flash_mlp[M].down_t.a.slot=mlp_slot;
++            if constexpr (g6nr::NR > 1) {
++                const dslot::Slot mlp_slot=make_flash_slot(m,2*i+1);
++                y.flash_mlp[M].k1.a.slot=mlp_slot;
++                y.flash_mlp[M].down_t.a.slot=mlp_slot;
++            }
+ #endif
+         }
+     }
+@@ -319,25 +321,28 @@ inline void launch_consume_mhc(Model& m,int c,int M,cudaStream_t st) {
+     const bool stage = knob::glm53f_dec_mhc_stage() && (M == 1 || M == 4);
+     const size_t payload = (size_t)M*HID*2;
+     dmark(DP_OTHER,st);
+-    if (mhc_fuse == 0)
+-        glue::k_wait_peers<<<1,32,0,st>>>(m.f,m.stepp,c,payload,glue::ERR_AR);
++    if constexpr (g6nr::NR > 1) {
++        if (mhc_fuse == 0)
++            glue::k_wait_peers<<<1,32,0,st>>>(m.f,m.stepp,c,payload,glue::ERR_AR);
++    }
+     dmark(c%2==0?DP_WAIT_A:DP_WAIT_M,st);
+-    const size_t wp = mhc_fuse ? payload : 0;
++    const size_t wp = (g6nr::NR > 1 && mhc_fuse) ? payload : 0;
++    const __nv_bfloat16* lpart = (g6nr::NR == 1) ? reinterpret_cast<const __nv_bfloat16*>(m.sc.part[c & 1]) : nullptr;
+     const int i=c/2;
+     if (!(c&1)) {
+         if (mhc_fuse == 2 && HID == 4096) {
+             dmark(DP_MHC_OI,st);
+             if(stage) {
+             flash_mhc::k_mhc_consume_fused<<<dim3(M,geom::HC_MIX),flash_mhc::THREADS,0,st>>>(
+-                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricStagedBlock{MhcFabricBlock{m.f,m.stepp,c,wp}},m.layers[i].hc[1],HID,geom::RMS_EPS_FLASH,
++                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricStagedBlock{MhcFabricBlock{m.f,m.stepp,c,wp,lpart}},m.layers[i].hc[1],HID,geom::RMS_EPS_FLASH,
+                 m.x2,m.xn2,m.sc.xf_x2,m.sc.xb_x2);
+             } else {
+             flash_mhc::k_mhc_consume_fused<<<dim3(M,geom::HC_MIX),flash_mhc::THREADS,0,st>>>(
+-                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp},m.layers[i].hc[1],HID,geom::RMS_EPS_FLASH,
++                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp,lpart},m.layers[i].hc[1],HID,geom::RMS_EPS_FLASH,
+                 m.x2,m.xn2,m.sc.xf_x2,m.sc.xb_x2);
+             }
+         } else {
+-            flash_mhc::k_mhc_out_inv<<<M,flash_mhc::THREADS,0,st>>>(flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp},HID,geom::RMS_EPS_FLASH);
++            flash_mhc::k_mhc_out_inv<<<M,flash_mhc::THREADS,0,st>>>(flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp,lpart},HID,geom::RMS_EPS_FLASH);
+             dmark(DP_MHC_OI,st);
+             launch_mhc_input(m,i,true,M,st);
+         }
+@@ -346,15 +351,15 @@ inline void launch_consume_mhc(Model& m,int c,int M,cudaStream_t st) {
+             dmark(DP_MHC_OI,st);
+             if(stage) {
+             flash_mhc::k_mhc_consume_fused<<<dim3(M,geom::HC_MIX),flash_mhc::THREADS,0,st>>>(
+-                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricStagedBlock{MhcFabricBlock{m.f,m.stepp,c,wp}},m.layers[i+1].hc[0],HID,geom::RMS_EPS_FLASH,
++                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricStagedBlock{MhcFabricBlock{m.f,m.stepp,c,wp,lpart}},m.layers[i+1].hc[0],HID,geom::RMS_EPS_FLASH,
+                 m.x,m.xn,m.sc.xf_x,m.sc.xb_x);
+             } else {
+             flash_mhc::k_mhc_consume_fused<<<dim3(M,geom::HC_MIX),flash_mhc::THREADS,0,st>>>(
+-                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp},m.layers[i+1].hc[0],HID,geom::RMS_EPS_FLASH,
++                flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp,lpart},m.layers[i+1].hc[0],HID,geom::RMS_EPS_FLASH,
+                 m.x,m.xn,m.sc.xf_x,m.sc.xb_x);
+             }
+         } else {
+-            flash_mhc::k_mhc_out_inv<<<M,flash_mhc::THREADS,0,st>>>(flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp},HID,geom::RMS_EPS_FLASH);
++            flash_mhc::k_mhc_out_inv<<<M,flash_mhc::THREADS,0,st>>>(flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp,lpart},HID,geom::RMS_EPS_FLASH);
+             dmark(DP_MHC_OI,st);
+             launch_mhc_input(m,i+1,false,M,st);
+         }
+@@ -363,15 +368,17 @@ inline void launch_consume_mhc(Model& m,int c,int M,cudaStream_t st) {
+         const int hcodec=head_for(m,M).lm_head.codec;
+         const bool f16_in=hcodec==bind::MXFP8 || hcodec==bind::FP8R || bind::is_int8_codec(hcodec);
+         flash_mhc::k_mhc_out_inv_final<<<M,flash_mhc::THREADS,0,st>>>(
+-            flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp},m.final_norm,HID,geom::RMS_EPS_FLASH,m.x,m.xn,m.resid,
++            flash_mhc::side(mhc_buffers(m),c&1),MhcFabricBlock{m.f,m.stepp,c,wp,lpart},m.final_norm,HID,geom::RMS_EPS_FLASH,m.x,m.xn,m.resid,
+             f16_in?m.sc.xf_head:nullptr,f16_in?nullptr:m.sc.xf_head);
+     }
+     dmark(c%2==0?DP_NORM_A:DP_NORM_M,st);
+ }
+ // MTP has one FP32 residual, no mHC. Rank-ordered BF16 partials match the main collectives.
+ inline void launch_consume_flash_draft(Model& m,int c,int M,cudaStream_t st) {
+-    glue::k_wait_peers<<<1,32,0,st>>>(m.f,m.stepp,c,(size_t)M*HID*2,glue::ERR_AR);
+-    flash_mtp::k_add<<<(M*HID+255)/256,256,0,st>>>(m.resid,MhcFabricBlock{m.f,m.stepp,c},M*HID);
++    if constexpr (g6nr::NR > 1)
++        glue::k_wait_peers<<<1,32,0,st>>>(m.f,m.stepp,c,(size_t)M*HID*2,glue::ERR_AR);
++    const __nv_bfloat16* lpart = (g6nr::NR == 1) ? reinterpret_cast<const __nv_bfloat16*>(m.sc.part[c & 1]) : nullptr;
++    flash_mtp::k_add<<<(M*HID+255)/256,256,0,st>>>(m.resid,MhcFabricBlock{m.f,m.stepp,c,0,lpart},M*HID);
+     const bool last=c==1;
+     flash_mtp::norm(m.resid,last?m.final_norm:m.layers[0].mlp_norm,last?m.xn:m.xn2,last?m.x:m.x2,M,st);
+     if(!last) flash_mhc::fragments(m.xn2,M,HID,m.sc.xf_x2,m.sc.xb_x2,st);
+@@ -379,16 +386,18 @@ inline void launch_consume_flash_draft(Model& m,int c,int M,cudaStream_t st) {
+ inline void launch_kda_block(Model& m,int i,int M,cudaStream_t st) {
+     dmark(DP_OTHER,st);
+ #ifdef DEC_SLOT
+-    const bool use_slot=m.layers[i].kda_w.ot.w!=nullptr;
++    const bool use_slot=(g6nr::NR > 1) && (m.layers[i].kda_w.ot.w!=nullptr);
+     const dslot::Slot slot=make_flash_slot(m,2*i);
+     kda::launch(m.layers[i].kda_w,m.kda_st,m.kda_sc,m.sc.xb_x,m.row_slot,M,m.sc.part[0],st,gv::O_BF16,m.x,m.sc.xf_x,&m.sc.dt,use_slot?&slot:nullptr);
+     dmark(DP_ATTN,st);
+-    if(use_slot) slot_publish(m,2*i,st);
+-    else put_publish(m,m.sc.part[0],2*i,M,st);
++    if constexpr (g6nr::NR > 1) {
++        if(use_slot) slot_publish(m,2*i,st);
++        else put_publish(m,m.sc.part[0],2*i,M,st);
++    }
+ #else
+     kda::launch(m.layers[i].kda_w,m.kda_st,m.kda_sc,m.sc.xb_x,m.row_slot,M,m.sc.part[0],st,gv::O_BF16,m.x,m.sc.xf_x,&m.sc.dt);
+     dmark(DP_ATTN,st);
+-    put_publish(m,m.sc.part[0],2*i,M,st);
++    if constexpr (g6nr::NR > 1) put_publish(m,m.sc.part[0],2*i,M,st);
+ #endif
+     dmark(DP_OPROJ,st);
+ }
+@@ -399,12 +408,14 @@ inline void launch_moe_block(Model& m,int i,int M,cudaStream_t st) {
+     if(m.rlog && b.w.moe)
+         G6RT_CK(cudaMemcpyAsync(m.rlog+(size_t)i*RLOG,b.plan,RLOG*sizeof(int),cudaMemcpyDeviceToHost,st));
+     dmark(DP_EXPERTS,st);
++    if constexpr (g6nr::NR > 1) {
+ #ifdef DEC_SLOT
+-    if(b.w.moe || b.glu_t.on) slot_publish(m,2*i+1,st);
+-    else put_publish(m,m.sc.part[1],2*i+1,M,st);
++        if(b.w.moe || b.glu_t.on) slot_publish(m,2*i+1,st);
++        else put_publish(m,m.sc.part[1],2*i+1,M,st);
+ #else
+-    put_publish(m,m.sc.part[1],2*i+1,M,st);
++        put_publish(m,m.sc.part[1],2*i+1,M,st);
+ #endif
++    }
+     dmark(DP_PUT_M,st);
+ }
+ inline void launch_dense_block(Model& m,int i,int M,cudaStream_t st) { launch_moe_block(m,i,M,st); }
+diff --git a/engine/runtime/g6m4.cu b/engine/runtime/g6m4.cu
+index 57c3474..e56aef7 100644
+--- a/engine/runtime/g6m4.cu
++++ b/engine/runtime/g6m4.cu
+@@ -1025,6 +1025,8 @@ int main(int argc, char** argv)
+         D.d.scratch_rows = max_step_rows;
+ #if G6_MODEL_FLASH
+         build_draft(D, m, find, cap, fd, dmalloc<u64>(1), st, MX);   // Flash draft prefill: decode draft steps (flash_prefill.cuh)
++        build_draft_head_i4(D, dhead, st);
++        build_draft_head2(D, dhead2, st);
+         D.d.graph = graph; D.d.in = in_d; D.d.out = out_d;
+ #else
+         if (mtp_split) { D.d.qs.mode = mtp_last ? 2 : 1; D.d.qs.iq = true; D.d.qs.eh = true; }   // GR8_MTP_SPLIT: eh_proj, q_a (+ kv_a/idx when !mtp_last), idx_q
+@@ -1065,7 +1067,7 @@ int main(int argc, char** argv)
+         const bool pfctx = MP && knob::dfl_pfctx();
+         dfl_build(DF, m, dfind, meta, fabf.dev(), dmalloc<u64>(1), dfl_sel < 0 ? meta.sel : dfl_sel == 1, st, pfctx);
+         if (dfl_i4)
+-            dfl_head_i4(DF, D.d.dh_i4 ? D.d.dh_i4 : head_i4_records(m.head_t.lm_head, m.vn, dhead.ks, R, "GR8_DFL_HEAD_I4", st),
++            dfl_head_i4(DF, D.d.dh_i4 ? D.d.dh_i4 : head_i4_records(m.head_t.lm_head, m.vn, dhead.ks, R, "GR8_DFL_HEAD_I4", st, &m.head_t.lm_head_scale),
+                         dhead.tpc, dhead.ks);
+         if (dfl_head2_on) dfl_head2(DF, m, D.d.dh2.codes ? &D.d.dh2 : nullptr, st);
+         if (dfl_body_i4_on) dfl_body_i4(DF, st);
+diff --git a/engine/runtime/image_input.h b/engine/runtime/image_input.h
+index 3e840ce..f2a5c48 100644
+--- a/engine/runtime/image_input.h
++++ b/engine/runtime/image_input.h
+@@ -28,7 +28,7 @@ constexpr int TOK_IMAGE = 129264;    // [cfg] DS41 image_token_id: <｜deepseek_
+ constexpr int TOK_IMAGE_GLM5V = 154854;   // [cfg] GLM-5.3-Flash image_token_id: <|image|>, every row of an image span
+ constexpr int TOK_IMAGE_INK2 = 200054;    // [cfg] Inkling-2-Small image_token_id: <|unused_200054|>, every row of an image span
+ constexpr int TOK_IMAGE_QW38 = 248056;    // [cfg] Qwen3.8-Flash-Next image_token_id: <|image_pad|>, every row of an image span
+-constexpr int IMAGES_MAX = 16;       // per request (the front end's limit)
++constexpr int IMAGES_MAX = 128;       // per request (the front end's limit)
+ constexpr int IMAGE_PATCH = 14;      // the DS41 and GLM-5.3-Flash patch size: their rgb is (vit_h * 14) x (vit_w * 14)
+ 
+ // The image geometry of the engine's model: its image token, its patch size in pixels and the span of a patch grid (0:
+diff --git a/engine/runtime/rank.cuh b/engine/runtime/rank.cuh
+index 4564938..cc4e0f2 100644
+--- a/engine/runtime/rank.cuh
++++ b/engine/runtime/rank.cuh
+@@ -2753,21 +2753,25 @@ inline DraftHeadI4 draft_head_i4_env()
+ // INT4 g32 head records [vn/16][192][288] of a rank's MXFP8 lm_head slice mx (G.lm_head.mx.gv), DEC_I4PAIR-repacked for
+ // k-part count ks; device memory owned by the caller for the life of the process. Shared by the MTP draft
+ // (GR8_DRAFT_HEAD_I4) and the DFlash2 drafter (GR8_DFL_HEAD_I4, dflash.cuh dfl_head_i4): same slice, same ks, one copy.
+-inline const uint8_t* head_i4_records(const bind::Tensor& mx, int vn, int ks, int rank, const char* who, cudaStream_t st)
+-{
+-    if (!mx.p || mx.nd != 3 || mx.shape[0] * 16 != vn || mx.shape[1] != HID / 32 || mx.shape[2] != head_i4::MXGR)
+-        die(std::string(who) + ": G.lm_head.mx.gv is not this rank's [vn/16][192][528] MXFP8 slice");
++inline const uint8_t* head_i4_records(const bind::Tensor& mx, int vn, int ks, int rank, const char* who, cudaStream_t st,
++                                      const bind::Tensor* hscale = nullptr)
++{
++    const bool is_mx = mx.p && mx.nd == 3 && mx.shape[0] * 16 == vn && mx.shape[1] == HID / 32 && mx.shape[2] == head_i4::MXGR;
++    const bool is_r8 = mx.p && mx.nd == 3 && mx.shape[0] * 16 == vn && mx.shape[1] == HID / 32 && mx.shape[2] == 512 && hscale && hscale->p;
++    if (!is_mx && !is_r8)
++        die(std::string(who) + ": lm_head is not this rank's MXFP8 [vn/16][HID/32][528] or FP8R [vn/16][HID/32][512] slice");
++    const float* rsc = is_r8 ? static_cast<const float*>(hscale->p) : nullptr;
+     const int tiles = vn / 16, ng = HID / 32;
+     uint8_t* rec = dmalloc<uint8_t>(head_i4::bytes(tiles, ng));
+-    head_i4::launch(static_cast<const uint8_t*>(mx.p), rec, tiles, ng, st);
++    head_i4::launch(static_cast<const uint8_t*>(mx.p), rec, tiles, ng, st, rsc);
+     G6RT_CK(cudaGetLastError());
+ #if DEC_I4PAIR
+     launch_i4pair(rec, tiles, ng, ks, st);      // the pair records gv_gemv reads for k-part count ks (ng % ks == 0: make_gv keeps it)
+     G6RT_CK(cudaGetLastError());
+ #endif
+     G6RT_CK(cudaStreamSynchronize(st));
+-    fprintf(stderr, "# rank %d: %s: INT4 g32 head records, %.1f MB (MXFP8 %.1f MB), ks %d\n", rank, who,
+-            head_i4::bytes(tiles, ng) / 1e6, (double)tiles * ng * head_i4::MXGR / 1e6, ks);
++    fprintf(stderr, "# rank %d: %s: INT4 g32 head records, %.1f MB (%s %.1f MB), ks %d\n", rank, who,
++            head_i4::bytes(tiles, ng) / 1e6, is_r8 ? "FP8R" : "MXFP8", (double)tiles * ng * (is_r8 ? 512 : head_i4::MXGR) / 1e6, ks);
+     return rec;
+ }
+ // after build_draft, before prepare / any capture of a draft step (head_for binds the records on first use)
+@@ -2777,7 +2781,7 @@ inline void build_draft_head_i4(Draft& D, const DraftHeadI4& c, cudaStream_t st)
+     if (!c.on) return;
+     for (int M = 1; M <= MX; ++M)
+         if (d.head[M].M) die("GR8_DRAFT_HEAD_I4: the draft head was bound before its INT4 records were made");
+-    d.dh_i4 = head_i4_records(d.head_t.lm_head, d.vn, c.ks, d.rank, "GR8_DRAFT_HEAD_I4", st);
++    d.dh_i4 = head_i4_records(d.head_t.lm_head, d.vn, c.ks, d.rank, "GR8_DRAFT_HEAD_I4", st, &d.head_t.lm_head_scale);
+     d.dh_tpc = c.tpc; d.dh_ks = c.ks;
+ }
+ // GR8_DRAFT_HEAD2=1|2 (default 0; needs --mtp; every rank, read at boot): the MTP draft's head in two stages (kernels/head2.cuh):
+@@ -2797,14 +2801,17 @@ inline void build_draft_head2(Draft& D, int mode, cudaStream_t st)
+     Model& d = D.d;
+     if (!mode) return;
+     const bind::Tensor& mx = d.head_t.lm_head;
+-    if (!mx.p || mx.nd != 3 || mx.shape[0] * 16 != d.vn || mx.shape[1] != HID / 32 || mx.shape[2] != head_i4::MXGR)
+-        die("GR8_DRAFT_HEAD2: G.lm_head.mx.gv is not this rank's [vn/16][192][528] MXFP8 slice");
++    const bool is_mx = mx.p && mx.nd == 3 && mx.shape[0] * 16 == d.vn && mx.shape[1] == HID / 32 && mx.shape[2] == head_i4::MXGR;
++    const bool is_r8 = mx.p && mx.nd == 3 && mx.shape[0] * 16 == d.vn && mx.shape[1] == HID / 32 && mx.shape[2] == 512 && d.head_t.lm_head_scale.p;
++    if (!is_mx && !is_r8)
++        die("GR8_DRAFT_HEAD2: lm_head is not this rank's MXFP8 [vn/16][HID/32][528] or FP8R [vn/16][HID/32][512] slice");
++    const float* rsc = is_r8 ? static_cast<const float*>(d.head_t.lm_head_scale.p) : nullptr;
+     if (const char* e = head2::init()) die(std::string("GR8_DRAFT_HEAD2: ") + e);
+     uint4* codes = dmalloc<uint4>(head2::code_bytes(d.vn) / 16);
+     __half2* scales = dmalloc<__half2>(head2::scale_bytes(d.vn) / 4);
+-    head2::convert(static_cast<const uint8_t*>(mx.p), codes, scales, d.vn, st);
++    head2::convert(static_cast<const uint8_t*>(mx.p), codes, scales, d.vn, st, rsc);
+     G6RT_CK(cudaGetLastError());
+-    d.dh2.codes = codes; d.dh2.scales = scales; d.dh2.mx = static_cast<const uint8_t*>(mx.p);
++    d.dh2.codes = codes; d.dh2.scales = scales; d.dh2.mx = static_cast<const uint8_t*>(mx.p); d.dh2.row_scale = rsc;
+     d.dh2.cand = dmalloc<int>((size_t)head2::MXM * head2::SL);
+     d.dh2.cl = dmalloc<float>((size_t)head2::MXM * head2::SL);
+     if (mode == 2)
+diff --git a/engine/runtime/s2/flash_checkpoint.h b/engine/runtime/s2/flash_checkpoint.h
+index 69187f9..1d27a3b 100644
+--- a/engine/runtime/s2/flash_checkpoint.h
++++ b/engine/runtime/s2/flash_checkpoint.h
+@@ -44,6 +44,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <limits>
+@@ -68,6 +69,18 @@ inline const char* flash_cache_name(FlashCache m) {
+ // the last cold prefill quantum boundary at or before the prompt's prefilled rows (prompt_tokens - 1: the last prompt
+ // token runs as the prompt-tail step). 0 = none. A quantum is full only while more than one lane's rows are left, so
+ // every quantum but the last starts and ends on the grid.
++// GLMTAIL=1: turn-tail checkpoint point (same rule in scheduler.rs flash_tail_point): last 64-row page boundary
++// at or before prompt_tokens - 1 - GLMTAIL_BACK (default 1). Paired with aligned_point so shared prefixes stay cached.
++inline uint32_t flash_tail_point(uint32_t prompt_tokens) {
++    static const int back = [] {
++        const char* on = getenv("GLMTAIL");
++        if (!on || std::string(on) != "1") return -1;
++        const char* b = getenv("GLMTAIL_BACK");
++        return b ? atoi(b) : 1;
++    }();
++    if (back < 0 || prompt_tokens <= uint32_t(back) + 1) return 0;
++    return (prompt_tokens - 1 - uint32_t(back)) / 64 * 64;
++}
+ inline uint32_t aligned_point(uint32_t prompt_tokens, uint32_t grid) {
+     if (!grid || prompt_tokens < 1) return 0;
+     return (prompt_tokens - 1) / grid * grid;
+diff --git a/engine/runtime/s2/flash_native.cuh b/engine/runtime/s2/flash_native.cuh
+index 40355fd..acfa2d7 100644
+--- a/engine/runtime/s2/flash_native.cuh
++++ b/engine/runtime/s2/flash_native.cuh
+@@ -128,12 +128,13 @@ inline void serve_flash(FlashContext c, const BootstrapConfig& bc, int chunk) {
+     std::vector<Run> bound(size_t(ks.sessions()));
+     std::vector<bool> live(size_t(ks.sessions()));
+     std::vector<uint32_t> capture_at(size_t(ks.sessions()));
++    std::vector<uint32_t> capture_tail_at(size_t(ks.sessions()));
+     std::vector<g6rt::CacheNamespace> capture_ns(size_t(ks.sessions()));
+-    // a quantum that ends at its session's capture_at has run: the capture waits for the next boundary's commits
++    // a quantum that ends at its session's capture_at / capture_tail_at has run: the capture waits for the next boundary's commits
+     // (before_work), so a Resize announced during the prefill and landing at that boundary sizes the store first.
+-    // Until then no step runs, and no other session's work touches the session's run or KDA slots: rows [0, capture_at)
++    // Until then no step runs, and no other session's work touches the session's run or KDA slots: rows [0, at)
+     // and its first KDA slot are the ones the quantum left
+-    struct Pending { int q; std::vector<int> tokens; uint64_t req; };
++    struct Pending { int q; std::vector<int> tokens; uint64_t req; bool tail = false; };
+     std::vector<Pending> pending;
+     auto take_capture = [&] {
+         if (pending.empty()) return;
+@@ -141,7 +142,7 @@ inline void serve_flash(FlashContext c, const BootstrapConfig& bc, int chunk) {
+         for (const Pending& x : pending) {
+             const uint32_t at = uint32_t(x.tokens.size() - 1);
+             const std::vector<int> list = pool.list(bound[size_t(x.q)]), cpl = c.cp_R ? cp_pages(x.q, list) : std::vector<int>{};
+-            const uint64_t gen = ck->capture(at, ks.base(x.q), x.q, list, x.tokens, capture_ns[size_t(x.q)], c.stream, false,
++            const uint64_t gen = ck->capture(at, ks.base(x.q), x.q, list, x.tokens, capture_ns[size_t(x.q)], c.stream, x.tail,
+                                              c.cp_R ? &cpl : nullptr);
+             if (gen) fprintf(stderr, "# flash ckpt request %llu kept %u rows (session %d) as entry %llu (%llu blocks) in %.1f ms; %zu entries\n",
+                              (unsigned long long)x.req, at, x.q, (unsigned long long)gen,
+@@ -193,7 +194,7 @@ inline void serve_flash(FlashContext c, const BootstrapConfig& bc, int chunk) {
+     // GR8_GLM53F_CACHE at bind, after the session's cold reset: a hit's entry into the run's rows [0, reuse) and the
+     // session's first KDA slot, then the prompt's checkpoint point
+     auto bind_ckpt = [&](const Grant& g, int q, const std::vector<int>& list) {
+-        capture_at[size_t(q)] = 0;
++        capture_at[size_t(q)] = 0; capture_tail_at[size_t(q)] = 0;
+         if (!ck) return;
+         capture_ns[size_t(q)] = g6rt::steering::cache_namespace(g.req.steering);
+         bool exact = true;   // the rows this request starts from are cold rows (no hit, or an aligned entry)
+@@ -215,6 +216,9 @@ inline void serve_flash(FlashContext c, const BootstrapConfig& bc, int chunk) {
+         // rows would not be cold rows
+         const uint32_t at = aligned_point(g.req.prompt_tokens, grid);
+         if (exact && at > g.reuse) capture_at[size_t(q)] = at;
++        // GLMTAIL v2 (dual-checkpoint): ALSO capture the turn-tail point without overwriting the shared aligned point!
++        const uint32_t tail = flash_tail_point(g.req.prompt_tokens);
++        if (tail > g.reuse && tail != capture_at[size_t(q)]) capture_tail_at[size_t(q)] = tail;
+     };
+     // the batched graphs (several sessions): kind, M and bucket. Flash's bound layers have no row class, so the main
+     // graphs of one M serve every class
+@@ -312,7 +316,7 @@ inline void serve_flash(FlashContext c, const BootstrapConfig& bc, int chunk) {
+     const int rank = c.main.rank;
+     // Flash's module (ModuleOps): its hooks as members over references to the locals they use. The locals outlive it and the service
+ #define FLASH_CAPTURES(X) X(c) X(sc) X(multi) X(pool) X(ks) X(pfseq) X(pfseq2) X(dseq) X(lp) X(lp_rows) X(dlp) X(dlp_rows) X(fence) \
+-    X(check) X(ck) X(ck_mu) X(bound) X(live) X(capture_at) X(pending) X(take_capture) X(reset_all) X(reset_check) \
++    X(check) X(ck) X(ck_mu) X(bound) X(live) X(capture_at) X(capture_tail_at) X(pending) X(take_capture) X(reset_all) X(reset_check) \
+     X(dirty) X(zflag) X(wrote) X(wrote_step) X(bind_ckpt) X(graphs) X(key) X(layout) X(draft_layout) X(widen) X(rank) \
+     X(extra) X(cp_split) X(rp) X(cp_staging) X(stage) X(solo_tables) X(cp_pages)
+     FLASH_CAPTURES(G6S2_CAPTURE_TYPE)
+@@ -555,11 +559,17 @@ inline void serve_flash(FlashContext c, const BootstrapConfig& bc, int chunk) {
+             if (mb) draft(c.prefill2, mb, a + ma);
+             if (cache) check();
+             uint32_t& at = capture_at[size_t(q)];
+-            if (at && first + rows == at) {   // the quantum that ends at the prompt's last grid point
++            if (at && first + rows == at) {   // aligned shared-prefix checkpoint (cold-exact)
+                 require(p.prompt.size() > at, "Flash checkpoint past the prompt");
+-                pending.push_back(Pending{q, std::vector<int>(p.prompt.begin(), p.prompt.begin() + at + 1), slot.req.id});
++                pending.push_back(Pending{q, std::vector<int>(p.prompt.begin(), p.prompt.begin() + at + 1), slot.req.id, false});
+                 at = 0;
+             }
++            uint32_t& tat = capture_tail_at[size_t(q)];
++            if (tat && first + rows == tat) {   // GLMTAIL v2 turn-tail checkpoint (conversation follow-up)
++                require(p.prompt.size() > tat, "Flash tail checkpoint past the prompt");
++                pending.push_back(Pending{q, std::vector<int>(p.prompt.begin(), p.prompt.begin() + tat + 1), slot.req.id, true});
++                tat = 0;
++            }
+             if (on) c.main.s2on = c.draft.d.s2on = true;
+             fprintf(stderr, "# flash serve request %llu prefill %u rows at %u (main + draft): %.3f ms\n",
+                     (unsigned long long)slot.req.id, rows, first,
+diff --git a/engine/scheduler-rs/src/control/io.rs b/engine/scheduler-rs/src/control/io.rs
+index 485e557..fec1f5c 100644
+--- a/engine/scheduler-rs/src/control/io.rs
++++ b/engine/scheduler-rs/src/control/io.rs
+@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ /// The largest frame: event metadata and request payloads (a 393K-token prompt, DS41 images up to 48 MiB of base64),
+ /// never model tensors.
+-pub const MAX_BYTES: usize = 64 << 20;
++pub const MAX_BYTES: usize = 512 << 20;
+ 
+ /// A connected control socket.
+ pub struct Io {
+diff --git a/engine/scheduler-rs/src/options.rs b/engine/scheduler-rs/src/options.rs
+index 45e48fa..2f124bd 100644
+--- a/engine/scheduler-rs/src/options.rs
++++ b/engine/scheduler-rs/src/options.rs
+@@ -702,11 +702,12 @@ fn flash_cache_mode(s: &[u8]) -> Result<i32, Str> {
+ 
+ /// spec_len.h SpecLen::flash_cost: Flash's verify table and MTP draft costs for the build's width
+ fn flash_cost(s: &mut SpecLen, tp: i32) {
++    const T1: [f64; 9] = [0.0, 51.2, 59.9, 68.2, 74.2, 83.2, 89.9, 98.0, 104.4];
+     const T2: [f64; 9] = [0.0, 28.7, 37.9, 45.7, 52.3, 59.0, 65.6, 71.7, 77.5];
+     const T3: [f64; 9] = [0.0, 24.8, 30.4, 35.8, 39.6, 46.4, 51.7, 56.2, 60.7];
+     const T4: [f64; 9] = [0.0, 20.5, 21.9, 25.4, 27.5, 33.0, 36.9, 40.7, 44.7];
+-    s.table = if tp == 4 { T4 } else if tp == 3 { T3 } else { T2 };
+-    s.draft_round = if tp == 4 { 2.6 } else if tp == 3 { 2.39 } else { 2.8 };
++    s.table = if tp == 4 { T4 } else if tp == 3 { T3 } else if tp == 1 { T1 } else { T2 };
++    s.draft_round = if tp == 4 { 2.6 } else if tp == 3 { 2.39 } else if tp == 1 { 4.0 } else { 2.8 };
+     s.draft_each = if tp == 4 { 1.25 } else if tp == 3 { 1.94 } else { 2.2 };
+ }
+ 
+@@ -1007,7 +1008,7 @@ pub fn parse(m: &ModuleInfo, api: &KnobApi, host: &Host, argv: &[Str]) -> Result
+         if flash {
+             flash_cost(&mut o.spec, nr);
+             if dfl {
+-                o.spec.draft_round = 5.3;
++                o.spec.draft_round = if nr == 1 { 3.8 } else { 5.3 };
+                 o.spec.draft_each = 0.0;
+             }
+         } else if !ds41 && nr == 2 {
+diff --git a/engine/scheduler-rs/src/scheduler.rs b/engine/scheduler-rs/src/scheduler.rs
+index 0364f59..d5d6a0f 100644
+--- a/engine/scheduler-rs/src/scheduler.rs
++++ b/engine/scheduler-rs/src/scheduler.rs
+@@ -865,6 +865,13 @@ pub fn plan(c: &Config, s: &[Slot], want_decode: bool, stalled: &[bool]) -> Quan
+         if p.req.ckpt_at > p.prefilled && p.req.ckpt_at < p.prefilled.saturating_add(q.rows) {
+             q.rows = p.req.ckpt_at - p.prefilled;
+         }
++        // GLMTAIL v2: also end a prefill quantum at the prompt's turn-tail point without skipping aligned boundaries
++        if left != 0 {
++            let t = flash_tail_point(p.req.prompt_tokens);
++            if t > p.prefilled && t - p.prefilled < q.rows {
++                q.rows = t - p.prefilled;
++            }
++        }
+     }
+     q
+ }
+@@ -1109,3 +1116,20 @@ mod tests {
+         assert_ne!(digest_head(&cap_config(400 * PAGE, 100 * PAGE), &st), base);
+     }
+ }
++
++/// GLMTAIL=1 (GLM-5.3-Flash turn-tail checkpoints): last 64-row page boundary at or before
++/// prompt_tokens - 1 - GLMTAIL_BACK (default 1). 0 = off. Matches flash_checkpoint.h flash_tail_point.
++pub fn flash_tail_point(prompt_tokens: u32) -> u32 {
++    use std::sync::OnceLock;
++    static BACK: OnceLock<Option<u32>> = OnceLock::new();
++    let back = *BACK.get_or_init(|| {
++        if std::env::var("GLMTAIL").ok().as_deref() != Some("1") {
++            return None;
++        }
++        Some(std::env::var("GLMTAIL_BACK").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
++    });
++    match back {
++        Some(b) if prompt_tokens > b + 1 => (prompt_tokens - 1 - b) / 64 * 64,
++        _ => 0,
++    }
++}
+diff --git a/frontend/g6front-rs/src/api.rs b/frontend/g6front-rs/src/api.rs
+index 933fcda..c7c6544 100644
+--- a/frontend/g6front-rs/src/api.rs
++++ b/frontend/g6front-rs/src/api.rs
+@@ -824,7 +824,7 @@ async fn with_images(
+         })
+         .collect();
+     // Match frontend/g6s2shim.py IMAGES_B64_MAX so oversized decoded RGB payloads return 400 instead of shim 500.
+-    const IMAGES_RGB_B64_MAX: usize = 96 << 20;
++    const IMAGES_RGB_B64_MAX: usize = 384 << 20;
+     let total_rgb_b64: usize = spans.iter().map(|s| s.rgb_b64.len()).sum();
+     if total_rgb_b64 > IMAGES_RGB_B64_MAX {
+         return Err(ApiError::bad(
+diff --git a/frontend/g6front-rs/src/vision.rs b/frontend/g6front-rs/src/vision.rs
+index 09a4a14..e40e607 100644
+--- a/frontend/g6front-rs/src/vision.rs
++++ b/frontend/g6front-rs/src/vision.rs
+@@ -36,9 +36,9 @@ pub const IMAGE_TOKEN_ID: u32 = 129_264;
+ pub const PAD_GREY: u8 = 127;
+ 
+ /// Per request: at most this many images ...
+-pub const MAX_IMAGES_PER_REQUEST: usize = 16;
++pub const MAX_IMAGES_PER_REQUEST: usize = 128;
+ /// ... and at most this many bytes of base64 among them.
+-pub const MAX_IMAGE_B64_BYTES_PER_REQUEST: usize = 48 << 20;
++pub const MAX_IMAGE_B64_BYTES_PER_REQUEST: usize = 192 << 20;
+ /// PIL's decompression-bomb limit (`2 * Image.MAX_IMAGE_PIXELS`): PIL refuses a larger image, so this does too.
+ pub const MAX_IMAGE_PIXELS: u64 = 178_956_970;
+ 
+diff --git a/frontend/g6front-rs/src/wire.rs b/frontend/g6front-rs/src/wire.rs
+index 4f20871..4bed131 100644
+--- a/frontend/g6front-rs/src/wire.rs
++++ b/frontend/g6front-rs/src/wire.rs
+@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
+ 
+ use crate::pyjson;
+ 
+-pub const MAX_FRAME: usize = 256 << 20;
++pub const MAX_FRAME: usize = 512 << 20;
+ 
+ #[derive(Debug)]
+ pub struct FrameError(pub String);
+diff --git a/frontend/g6s2shim.py b/frontend/g6s2shim.py
+index dedafce..1ba92cc 100644
+--- a/frontend/g6s2shim.py
++++ b/frontend/g6s2shim.py
+@@ -91,8 +91,8 @@ GLM5V_IMAGE_TOKEN, GLM5V_MERGE, GLM5V_MIN_TOKENS, GLM5V_MAX_TOKENS = 154854, 2,
+ INK2_IMAGE_TOKEN, INK2_PATCH, INK2_MERGE, INK2_MIN_TOKENS, INK2_MAX_TOKENS = 200054, 20, 2, 1, 6400
+ # Qwen3.8-Flash-Next (vision.s2 says qw38): engine/runtime/qw38_vision_plan.h
+ QW38_IMAGE_TOKEN, QW38_PATCH, QW38_MERGE, QW38_MIN_TOKENS, QW38_MAX_TOKENS = 248056, 16, 2, 1, 16384
+-IMAGES_MAX = 16
+-IMAGES_B64_MAX = 96 << 20
++IMAGES_MAX = 128
++IMAGES_B64_MAX = 384 << 20
+ 
+ 
+ def payload_hash(data: bytes) -> int:
+diff --git a/frontend/wire.py b/frontend/wire.py
+index aa50ca9..21f1072 100644
+--- a/frontend/wire.py
++++ b/frontend/wire.py
+@@ -3,7 +3,7 @@ import asyncio
+ import json
+ import struct
+ 
+-MAX_FRAME = 256 << 20
++MAX_FRAME = 512 << 20
+ _HDR = struct.Struct('>I')
+ 
+ 

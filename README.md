@@ -1,10 +1,8 @@
 # GLM-5.3 Flash on a single Spark
 
-![GLM-5.3 Flash on a single Spark. Single-stream decode averaged 40.7 tok/s. In one six-turn session, median first-token wait fell from 3.46 to 2.17 seconds with turn-tail.](gr8/results/2026-11-18-gx10/turn-tail-x.png)
+**44.6 tok/s** single-stream decode (**45.2 tok/s** at `MTP=1`), **1,203 tok/s** cold 33K prefill, native **vision**, **tool calling**, and **262K context** for GLM-5.3 Flash on one NVIDIA GB10, served by GR8 (`opt4`) with KindlingAI's EXLR8 `bit201` checkpoint, INT4 KV cache, native INT4 DFlash2 drafting with 2-bit shortlist heads, and shared-prefix waterfill scheduling.
 
-**40.7 tok/s** single-stream decode for GLM-5.3 Flash on one NVIDIA GB10, served by GR8 with KindlingAI's EXLR8 bit201 checkpoint, INT4 KV cache and adaptive DFlash2 decoding. A turn-tail patch lets each follow-up reuse more of the previous prompt: in one six-turn session, median first-token wait fell from **3.46 s to 2.17 s**.
-
-Measured on an ASUS Ascent GX10 (NVIDIA GB10, the same chip as DGX Spark, 128 GB unified memory). [Full GR8 recipe](gr8/README.md) · [Raw results, including eight concurrent sessions](gr8/results/2026-11-18-gx10/README.md)
+Measured on an ASUS Ascent GX10 (NVIDIA GB10, the same chip as DGX Spark, 128 GB unified memory). [Full GR8 `opt4` recipe](gr8/README.md) · [Nov 30 `opt4` receipts](gr8/results/2026-11-30-gx10-opt4/README.md) · [Earlier Nov 18 turn-tail comparison](gr8/results/2026-11-18-gx10/README.md)
 
 ## Run it
 
@@ -16,18 +14,18 @@ cd glm53-flash-single-spark/gr8
 bash run.sh
 ```
 
-The launcher builds the image if needed, serves on port 8000 with turn-tail enabled, and checks for a real chat answer. It needs 108 GiB of available host memory at startup and at least 87 GB of disk for the model and drafter. `bash run.sh --stop` shuts it down; `bash run.sh off` serves the patch-off baseline. [Requirements and individual steps](gr8/README.md#run-it)
+The launcher builds the patched `opt4` image if needed, converts the pinned DFlash2 drafter to native INT4 (`tp1-int4`) inside `glm53f-cache` on first launch, serves on port 8000 (`CAP=262144`, `SESS=8`, `MTP=3`, 8G SSD cache, vision enabled), and checks for a real chat answer. It needs 108 GiB of available host memory at startup and at least 87 GB of disk for the model and drafter. `bash run.sh --stop` shuts it down; `MTP=1 bash run.sh` leaves ~11.5 GiB free RAM (45.2 tok/s single-stream); `bash run.sh parity` serves the bit-exact greedy parity profile. [Requirements and individual steps](gr8/README.md#run-it)
 
-The measured settings boot only with about 113.5 GiB available. If the engine stops with "the rest of the boot needs 8.0", run `CAP=131072 bash run.sh` (or `SESS=4`); single-stream decode is the same. [If the boot runs out of memory](gr8/README.md#if-the-boot-runs-out-of-memory)
+## Measured (`gr8-tail:2` → `opt4`)
 
-## Measured
+- **44.62 tok/s** decode mean of four prompt medians at `MTP=3` (**45.15 tok/s** at `MTP=1`), up from **39.72 tok/s** on the previous `gr8-tail:2` recipe (**+12.3% / +13.7%**).
+- **1,203 tok/s** cold ~33K prefill (27.7 s), up from **942 tok/s** (35.4 s) (**+27.7%**).
+- **1.70 s** median first-token wait in a single six-turn code-review session (down from **2.23 s**, **−23.8%**; wall time **47.0 s → 38.4 s**).
+- **Eight concurrent sessions (48 turns):** raising the SSD cache tier to 8G with `MTP=3` and shared-prefix waterfill scheduling fixed the opening-turn cache cliff — cached input rose from **72.9% → 85.1%**, P90 TTFT dropped **50.48 s → 16.26 s (−67.8%)**, and wall time fell **290.1 s → 188.8 s (−34.9%)**.
+- **Vision, tools & long context:** 1-image, 2-image, 512×256 striped image, and structured tool calls all pass; 138,815-token needle retrieval passes at 1,145.5 tok/s prefill (`CAP=262144`).
+- **4/4 exact greedy parity** (SHA-256 match vs stock GR8 `v1.7.1`) verified in `parity` mode (`GR8_GLM53F_PF_SPARSE_MLA_V2=0`). Default `opt4` enables sparse-MLA v2 prefill for the +27.7% prefill speedup.
 
-- **40.71 tok/s** decode with turn-tail on and **40.83 tok/s** off, mean of four prompt medians, single stream.
-- **3.46 s → 2.17 s** median first-token wait in one six-turn session.
-- At **eight concurrent sessions**, all eight opening turns missed the cache with turn-tail on, and the 48-turn replay took 268.8 s on against 249.4 s off. The patch helps a single multi-turn conversation, not parallel load.
-- The extra checkpoints are approximate and are not reloaded from the persistent store, so the gain assumes the server stays up through the conversation.
-
-[What the patch changes](gr8/README.md#what-the-patch-changes) · [Reproduce the comparison](gr8/README.md#reproduce-the-comparison)
+[What `opt4` changes](gr8/README.md#what-glm53f-opt4patch-changes) · [Reproduce the comparison](gr8/README.md#reproduce-the-comparison)
 
 ## Previous recipe: TensorFold Mosaic
 

@@ -1,0 +1,20 @@
+{
+  "needle_128k": {
+    "prompt_tokens": 138815,
+    "ttft_s": 121.1852,
+    "prefill_tps": 1145.5,
+    "decode_tps": 37.21,
+    "finish": "stop",
+    "ok": true,
+    "answer": "ATLAS-8319-COBALT",
+    "reason_tail": " ATLAS-8319-COBALT.\"\n\nThe question asks to reply with ONLY the key. So I should just provide the key without any additional text.\n\nThe key is: ATLAS-8319-COBALT",
+    "preview_attempts": [
+      {
+        "record_count": 5000,
+        "prompt_tokens": 138815,
+        "max_model_len": 262130
+      }
+    ],
+    "prompt_sha256": "089e7d71cea25279a9047b91fc72f2d2ed1b20a7c6d7e53f882c33b1bf014db1"
+  }
+}

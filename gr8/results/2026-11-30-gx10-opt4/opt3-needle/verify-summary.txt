@@ -1,0 +1,11 @@
+[parity p_code] sha=b08af82bac3d toks=256 34.16 tok/s
+[parity p_math] sha=bbcb3ce8b594 toks=256 45.38 tok/s
+[parity p_prose] sha=88d361431772 toks=256 32.22 tok/s
+[parity p_json] sha=0f9ec7effbbb toks=256 38.3 tok/s
+[sampled T=0.7 code] 39.11 tok/s ttft=0.274s toks=512
+[tools] ok=True finish=tool_calls
+[vision 1-img] ok=True ttft=0.7759s ans='Red circle'
+[vision 2-img] ok=True ttft=0.7936s ans='Based on the images provided:\n\n* **Image 1:** Red circle\n* **Image 2:** Blue square'
+[vision 512x256] ok=True ans='Green, blue, red'
+[needle calibrated] 138815 tokens, 5000 records
+[needle] ok=True prompt=138815 tokens, TTFT=121.1852 s, answer='ATLAS-8319-COBALT'

@@ -1,0 +1,16 @@
+{"category": "code", "repeat": 0, "warmup": true, "completion_tokens": 400, "ttft_s": 0.7213730190005663, "decode_tok_s": 35.04482985357795}
+{"category": "code", "repeat": 1, "warmup": false, "completion_tokens": 400, "ttft_s": 0.19817025500015006, "decode_tok_s": 34.78350531791746}
+{"category": "code", "repeat": 2, "warmup": false, "completion_tokens": 400, "ttft_s": 0.1993586039998263, "decode_tok_s": 32.725034774210876}
+{"category": "code", "repeat": 3, "warmup": false, "completion_tokens": 400, "ttft_s": 0.19888087900017126, "decode_tok_s": 34.57906946363999}
+{"category": "math", "repeat": 0, "warmup": true, "completion_tokens": 400, "ttft_s": 0.7950618380000378, "decode_tok_s": 33.13272178893034}
+{"category": "math", "repeat": 1, "warmup": false, "completion_tokens": 400, "ttft_s": 0.31524626900045405, "decode_tok_s": 32.18574996394947}
+{"category": "math", "repeat": 2, "warmup": false, "completion_tokens": 400, "ttft_s": 0.3139735060003659, "decode_tok_s": 32.640815447006666}
+{"category": "math", "repeat": 3, "warmup": false, "completion_tokens": 400, "ttft_s": 0.3133049010002651, "decode_tok_s": 32.69929400348423}
+{"category": "prose", "repeat": 0, "warmup": true, "completion_tokens": 400, "ttft_s": 0.3263713340002141, "decode_tok_s": 28.532441269556106}
+{"category": "prose", "repeat": 1, "warmup": false, "completion_tokens": 400, "ttft_s": 0.3247067789998255, "decode_tok_s": 28.53468029834234}
+{"category": "prose", "repeat": 2, "warmup": false, "completion_tokens": 400, "ttft_s": 0.32630751200031227, "decode_tok_s": 28.553193271341794}
+{"category": "prose", "repeat": 3, "warmup": false, "completion_tokens": 400, "ttft_s": 0.3254190190000372, "decode_tok_s": 28.5567099666557}
+{"category": "structured", "repeat": 0, "warmup": true, "completion_tokens": 400, "ttft_s": 0.29009666000001744, "decode_tok_s": 63.12324167085558}
+{"category": "structured", "repeat": 1, "warmup": false, "completion_tokens": 400, "ttft_s": 0.29084709100061445, "decode_tok_s": 62.97452496181869}
+{"category": "structured", "repeat": 2, "warmup": false, "completion_tokens": 400, "ttft_s": 0.29076942699975916, "decode_tok_s": 63.15783299362181}
+{"category": "structured", "repeat": 3, "warmup": false, "completion_tokens": 400, "ttft_s": 0.2896819260004122, "decode_tok_s": 63.1104076789596}

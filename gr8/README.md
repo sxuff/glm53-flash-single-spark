@@ -1,20 +1,29 @@
-# GLM-5.3 Flash on a single Spark with GR8 turn-tail checkpoints
+# GLM-5.3 Flash on a single Spark with GR8 (`opt4`)
 
-Run the text model on one NVIDIA GB10 with KindlingAI's EXLR8 bit201 checkpoint, INT4 KV cache and adaptive DFlash2 decoding. The turn-tail patch lets a follow-up request reuse more of the preceding prompt. This recipe uses the same engine source and cache settings as the November 18 ASUS Ascent GX10 comparison.
+Run GLM-5.3 Flash with native vision, tool calling, and 262K context on one NVIDIA GB10 using KindlingAI's EXLR8 `bit201` checkpoint, INT4 KV cache, native INT4 adaptive DFlash2 drafting, and the `opt4` GR8 engine patch (`e4950b4` / `v1.7.1` + PR #650 vision).
 
-## 40.7 tok/s on a single Spark
+## 44.6 tok/s decode · 1,203 tok/s prefill · 1.70 s multi-turn TTFT
 
-![GLM-5.3 Flash on a single Spark. Single-stream decode averaged 40.7 tok/s. In one six-turn session, median first-token wait fell from 3.46 to 2.17 seconds with turn-tail.](results/2026-11-18-gx10/turn-tail-x.png)
+Measured November 30, 2026 on one ASUS Ascent GX10 (NVIDIA GB10, 128 GB unified memory) against the earlier published GR8 turn-tail recipe (`gr8-tail:2`) at `CAP=262144`, `SESS=8`:
 
-On one ASUS GX10, single-stream decode averaged **40.71 tok/s** with turn-tail on and **40.83 tok/s** off across four prompt medians. In one six-turn session, median first-token wait fell from **3.46 s to 2.17 s**. At eight concurrent sessions, all eight opening turns missed the cache with turn-tail on, and the 48-turn replay took 268.8 s on versus 249.4 s off. Both arms used a fresh 4G SSD prompt cache.
+| Metric | Previous (`gr8-tail:2`) | `opt4` (`MTP=3`, 8G SSD) | Gain |
+|---|---:|---:|---:|
+| Single-stream decode (mean of 4 medians) | 39.72 tok/s | **44.62 tok/s** (`45.15` at `MTP=1`) | **+12.3%** (`+13.7%`) |
+| Cold ~33K prefill (mean of 2 probes) | 942.4 tok/s (35.4 s) | **1,203.0 tok/s** (27.7 s) | **+27.7%** |
+| 1-session 6-turn replay (med TTFT / wall) | 2.23 s / 47.0 s | **1.70 s / 38.4 s** | **−23.8% TTFT / −18.3% wall** |
+| 2-session 12-turn replay (wall) | 82.3 s | **52.0 s** | **−36.8% wall** |
+| 4-session 24-turn replay (wall) | 111.0 s | **88.7 s** | **−20.1% wall** |
+| 8-session 48-turn replay (cached / P90 TTFT / wall) | 72.9% / 50.5 s / 290.1 s | **85.1% / 16.3 s / 188.8 s** | **−67.8% P90 / −34.9% wall** |
+| Vision & tool calling | Text only | **1-img / 2-img / 512×256 + tools PASS** | Native GLM-5.3 vision |
+| Exact greedy parity vs stock GR8 `v1.7.1` | — | **4/4 bit-exact SHA-256** (`parity` mode) | Verified |
 
-[Full results and per-turn timings](results/2026-11-18-gx10/README.md) · [Result card](results/2026-11-18-gx10/turn-tail.png)
+[Full `opt4` results and raw receipts](results/2026-11-30-gx10-opt4/README.md) · [Earlier Nov 18 turn-tail comparison](results/2026-11-18-gx10/README.md) · [Nov 24 memory & settings log](results/2026-11-24-gx10-skill/README.md)
 
 ## Run it
 
-Use a Linux aarch64 GB10 with Docker, NVIDIA Container Toolkit, Docker Buildx, Git, Bash, Python 3.9+ and `ss` (iproute2). The measured launcher checks for 108 GiB of available host memory at startup. KindlingAI's model and drafter download needs at least 87 GB of disk. Allow additional space for the 4G SSD cache, container layers and the compiler build cache. [Upstream hardware and storage requirements](https://github.com/kindlingai/glm-5.3-flash-exlr8-1x-spark/blob/30d5790d5720ef7a181217b93c6041c7814be90a/README.md#what-you-need)
+Use a Linux aarch64 GB10 with Docker, NVIDIA Container Toolkit, Docker Buildx, Git, Bash, Python 3.9+, and `ss` (iproute2). The launcher checks for 108 GiB of available host memory at startup. KindlingAI's model and drafter download needs at least 87 GB of disk, plus room for the 8G SSD prompt cache, container layers, and the compiler build cache. [Upstream hardware and storage requirements](https://github.com/kindlingai/glm-5.3-flash-exlr8-1x-spark/blob/30d5790d5720ef7a181217b93c6041c7814be90a/README.md#what-you-need)
 
-On an idle Spark, clone the repository and launch the recipe. If you already extracted the recipe archive, run `bash run.sh` in the extracted directory.
+On an idle Spark, clone the repository and launch the recipe:
 
 ```bash
 git clone https://github.com/sxuff/glm53-flash-single-spark.git
@@ -22,7 +31,7 @@ cd glm53-flash-single-spark/gr8
 bash run.sh
 ```
 
-The launcher builds the image if needed, serves with turn-tail enabled, and verifies a chat response. For individual steps, use `bash build.sh`, `bash serve.sh on` and `python3 smoke.py on`. The build fetches a pinned GR8 checkout, verifies the source tree and patch, compiles the ARM64 engine, and overlays it on the pinned KindlingAI image. The server downloads the pinned target and drafter on first launch. The smoke check inspects the running engine's settings and waits for an actual chat answer. The model catalog can appear before the GPU worker is ready.
+The launcher builds the patched image if needed, auto-converts the pinned DFlash2 drafter to native INT4 (`tp1-int4`) inside `glm53f-cache` on first launch, serves on port 8000 with the full `opt4` stack (`CAP=262144`, `SESS=8`, `MTP=3`, 8G SSD tier, vision on), and verifies both the running worker flags and a live chat response.
 
 ```bash
 curl -sS http://127.0.0.1:8000/v1/chat/completions \
@@ -30,47 +39,56 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"glm-5.3-flash","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":128}'
 ```
 
-To switch to the patch-off baseline, run `bash run.sh --stop`, then `bash run.sh off`. Use `bash run.sh --stop` to shut down either mode. The launcher defaults to port 8000, the `glm53f-cache` weight volume, and separate on/off prompt and runtime volumes. The image listens on the host network.
+### Profiles and overrides
 
-On the GX10 that produced these results, **`gr8-tail:2` is already built**. Use `export IMAGE=gr8-tail:2` for a new launch there. To verify the existing systemd-managed instance on port 8000, run `python3 smoke.py on --container glm53f-1x-spark`. Running a new instance on the same GB10 requires releasing the GPU first.
+- `bash run.sh` (or `bash run.sh on`) — default `opt4` profile (`MTP=3`, INT4 DFlash2, turn-tail, shared waterfill, vision, 8G SSD; leaves ~6.8 GiB `MemAvailable` with 0 B swap).
+- `MTP=1 bash run.sh` — higher memory headroom (~11.5 GiB `MemAvailable`) and slightly faster single-stream decode (**45.15 tok/s**).
+- `bash run.sh parity` — exact greedy parity mode (`GR8_GLM53F_PF_SPARSE_MLA_V2=0`, `DFLASH=0`, `MTP=1`), matching upstream GR8 `v1.7.1` SHA-256 token-for-token on 4/4 parity prompts.
+- `bash run.sh off` — same `opt4` build with `GLMTAIL=0` (used by `bench/compare.sh`).
+- `bash run.sh --stop` — shuts down the running container.
 
 ### If the boot runs out of memory
 
-The measured settings (`CAP=327680`, eight session slots) need about 113.5 GiB of available memory when the engine starts, well above the launcher's 108 GiB check. On November 24 the same GX10 had 112.8–113.7 GiB available with the desktop and an agent running, and the boot stopped with `7.70 GiB left after the weights and part of a KV pool of 327680 tokens; the rest of the boot needs 8.0`. At `CAP=262144` it booted only when 113.5 GiB or more was available. Two settings make it boot reliably:
+The default `opt4` profile (`CAP=262144`, `SESS=8`, `MTP=3`) uses less memory than the earlier `CAP=327680` recipe (~6.8 GiB free after boot on a 128 GB GB10, 0 B swap). If a desktop or background process leaves less headroom, lower one knob:
 
 ```bash
-CAP=131072 bash run.sh   # the KV pool the sessions share; one request up to 131,058 tokens
-SESS=4 bash run.sh       # four session slots instead of eight, about 1.2 GB less (KDA state, 153 MB a slot)
+MTP=1 bash run.sh        # ~4.7 GiB more free RAM; 45.15 tok/s single-stream decode
+CAP=131072 bash run.sh   # smaller shared KV pool; one request up to 131,058 tokens
+SESS=4 bash run.sh       # four session slots instead of eight (~1.2 GB less KDA state)
 ```
 
-`serve.sh` passes both to the image, sets `MAX_MODEL_LEN` to `CAP` less the 14 guard rows when `CAP` is below 262,144 (the image refuses a smaller `CAP` otherwise), and `smoke.py` checks the values it was given. Single-stream decode does not depend on `CAP`: 31.3–31.6 tok/s at 262,144 and 131,072 on the same benchmark. [Measurements](results/2026-11-24-gx10-skill/README.md)
+`serve.sh` passes `CAP`, `SESS`, and `MTP` to the container, sets `MAX_MODEL_LEN=$((CAP - 14))` whenever `CAP <= 262144`, and `smoke.py` verifies the values it was given. [Nov 24 memory measurements](results/2026-11-24-gx10-skill/README.md)
 
 ## Reproduce the comparison
 
-With the GPU free, run the comparison from the recipe directory.
+With the GPU free, run the paired `off` / `on` comparison from this directory:
 
 ```bash
-bash bench/compare.sh ./my-4g-comparison
-python3 bench/summarize.py ./my-4g-comparison
+bash bench/compare.sh ./my-opt4-comparison
+python3 bench/summarize.py ./my-opt4-comparison
 ```
 
-Choose a new output directory for each comparison. The script downloads and verifies the small public input fixtures, shares the cached model weights, and allocates fresh benchmark prompt and runtime volumes for each arm. It runs **off, then on**, removes its temporary volumes, and keeps the measurements. To compare a specific local image, set `IMAGE` before running. The default benchmark HTTP port is 18100. [Benchmark inputs and individual commands](bench/README.md)
+Choose a new output directory for each comparison. The script downloads and verifies the small public input fixtures, shares the cached model weights, allocates fresh benchmark prompt and runtime volumes for each arm, runs **off, then on**, removes temporary volumes, and keeps the measurements. Set `IMAGE` to compare a specific local tag. [Benchmark inputs and individual commands](bench/README.md)
 
-## What the patch changes
+## What `glm53f-opt4.patch` changes
 
-Stock GR8 captures aligned prompt checkpoints. With `GLMTAIL=1`, the scheduler can end a prefill step on the last eligible 64-token page boundary near the end of the prompt. On a follow-up with a matching prefix, the worker can restore that state and process a shorter suffix. A prompt that changes earlier in the conversation can reuse only its matching prefix.
+Applied cleanly onto upstream `kindlingai/gr8` commit `e4950b4` (`v1.7.1` + PR #650 GLM-5.3 vision, 23 files, `+370/-101` lines):
 
-GR8 marks these extra checkpoints as approximate. The persistent-store reload path rejects entries marked terminal, so the measurements cover a server that stays up throughout the conversation. The preserved aligned checkpoints use GR8's original behavior. The separate quality test performed November 17 scored 49/50 on multi-turn GSM8K in both modes at the earlier 12G SSD setting. The November 18 comparison measures the 4G setting and has no task-quality score. [Upstream reload validation](https://github.com/kindlingai/gr8/blob/d598965a1bbf3cd220ad9ad856bfd63da2466424/engine/runtime/s2/flash_ckpt_index.h#L135-L145)
+1. **Drafting & decode speed:** 2-bit shortlist draft heads (`GR8_DFL_HEAD2=1`, `GR8_DRAFT_HEAD2=1` in `head2.cuh`, `head_i4.cuh`, `dflash.cuh`, `rank.cuh`, `g6m4.cu`), native INT4 DFlash2 body (`tp1-int4`), router warp tuning (`GR8_GLM53F_ROUTER_NW=4`), decode mHC staging (`GR8_GLM53F_DEC_MHC_STAGE=0`), and a GB10 TP=1 calibrated `SpecLen` cost table (`options.rs`, `GR8_SPEC_K0=1`, `GR8_SPEC_DRAFT=3.6,5.5,3.5`).
+2. **Prefill & TP=1 fast paths:** fused 64-head sparse MLA prefill (`flash_attn.cu`), TP=1 peer-copy/sync bypass (`flash_prefill.cuh`), and dead BF16 KDA copy removal (`flash.rs`, `kda.cuh`).
+3. **Multi-turn & concurrent scheduling:** turn-tail checkpoints (`GLMTAIL=1`), shared-prefix waterfill scheduling (`GR8_S2_SHARED_WATERFILL=1`, margin `0.02`), decode-priority batching (`GR8_S2_DECODE_ROUNDS=4`, `GR8_S2_DECODE_PF=0`), `MTP=3`, and an 8G persistent SSD prompt tier (`kv-store.yaml`) that removes the 8-session opening-turn cache cliff.
+4. **Native GLM-5.3 vision:** enables `GR8_GLM53F_VISION=1` and raises multi-image input caps (`image_input.h`, `g6front-rs`, `g6s2shim.py`, `wire.py`).
+
+### Measured configuration
 
 | Setting | Measured value |
 |---|---|
 | Hardware | One ASUS Ascent GX10, NVIDIA GB10, 128 GB unified memory |
-| Target | GLM-5.3-Flash, KindlingAI EXLR8 bit201 |
-| Drafting | IncoAI DFlash2, adaptive, MTP 1 |
-| Engine capacity setting | 327,680, eight session slots |
-| Model length in the API catalog | 262,144 tokens |
-| Prefill | One lane, 2,048 rows |
-| KV cache | INT4, spare RAM floor 2G, persistent SSD tier 4G |
-| Patch switch | `EXTRA_ENV=GLMTAIL=0` or `EXTRA_ENV=GLMTAIL=1` passed through the image entry point |
+| Target | GLM-5.3-Flash, KindlingAI EXLR8 `bit201` (`901ad08`) |
+| Drafting | IncoAI DFlash2 (`bf582e4`), native INT4 (`tp1-int4`), 2-bit shortlist heads, adaptive, `MTP=3` |
+| Engine capacity | `CAP=262144`, `MAX_MODEL_LEN=262130`, `SESS=8` |
+| Prefill | One lane, 2,048 rows (`--pf-lanes 1 --prefill 2048`) |
+| KV cache | INT4, spare RAM floor 2G, persistent SSD tier 8G |
+| Vision | Native GLM-5.3 vision enabled (`GR8_GLM53F_VISION=1`) |
 
-[Patch, upstream sources, image digests and credits](NOTICE.md)
+[Patches, upstream sources, image digests and credits](NOTICE.md)

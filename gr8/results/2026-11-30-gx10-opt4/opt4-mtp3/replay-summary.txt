@@ -1,0 +1,6 @@
+warmup {'prompt_tokens': 4398, 'cached_tokens': 0, 'latency_s': 7.871007961002761}
+rep 1 level 1: 6 turns, wall 38.4s, output 27.2 tok/s
+rep 1 level 2: 12 turns, wall 52.0s, output 28.5 tok/s
+rep 1 level 4: 24 turns, wall 88.7s, output 28.2 tok/s
+rep 1 level 8: 48 turns, wall 188.8s, output 34.9 tok/s
+ALL_DONE 90

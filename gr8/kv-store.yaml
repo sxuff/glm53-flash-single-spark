@@ -3,4 +3,4 @@ caches:
 tiers:
   - cache: spare
     store:
-      ssd: {path: /var/lib/gr8/prompts, size_per_rank: 4G, persist: true}
+      ssd: {path: /var/lib/gr8/prompts, size_per_rank: 8G, persist: true}

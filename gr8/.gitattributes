@@ -3,3 +3,4 @@
 *.patch -text -whitespace
 *.yaml text eol=lf
 Dockerfile.tail text eol=lf
+Dockerfile.opt4 text eol=lf

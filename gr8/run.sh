@@ -6,12 +6,12 @@ mode="${1:-on}"
 [[ $# -le 1 ]] || { echo "Expected at most one argument" >&2; exit 2; }
 case "$mode" in
   --stop) exec bash serve.sh stop ;;
-  --help|-h) echo "Usage: bash run.sh [on|off|--stop]"; exit 0 ;;
-  on|off) ;;
-  *) echo "Usage: bash run.sh [on|off|--stop]" >&2; exit 2 ;;
+  --help|-h) echo "Usage: bash run.sh [on|off|parity|--stop]"; exit 0 ;;
+  on|off|parity) ;;
+  *) echo "Usage: bash run.sh [on|off|parity|--stop]" >&2; exit 2 ;;
 esac
-export IMAGE="${IMAGE:-sxuff/glm53f-gr8-tail:2}"
-container="${CONTAINER:-sxuff-glm53f-tail}"
+export IMAGE="${IMAGE:-sxuff/glm53f-gr8-opt4:1}"
+container="${CONTAINER:-sxuff-glm53f-opt4}"
 port="${PORT:-8000}"
 docker info >/dev/null
 if docker inspect --type container "$container" >/dev/null 2>&1; then

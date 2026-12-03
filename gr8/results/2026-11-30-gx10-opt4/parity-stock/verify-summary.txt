@@ -1,0 +1,5 @@
+[parity p_code] sha=ffd1d72d1b7b toks=256 28.85 tok/s
+[parity p_math] sha=96dce59378ef toks=256 31.25 tok/s
+[parity p_prose] sha=57a1a10b8f87 toks=256 29.48 tok/s
+[parity p_json] sha=02ad5e15cca0 toks=256 30.06 tok/s
+[sampled T=0.7 code] 28.85 tok/s ttft=0.2738s toks=512
