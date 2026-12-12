@@ -50,3 +50,13 @@ The recipe carries two patches against the upstream runtime:
 - License: Apache-2.0 from 0.6.0. Releases up to 0.5.0 were MIT.
 
 `patches/` holds modifications to that source and new files written for this recipe. The upstream files the patches change stay under Apache-2.0, and each patch states what was changed in them. The files the patches add are MIT, as the rest of this repository. TensorFold's own code is not copied here beyond the context lines of the patches. The checkpoint is `turboderp/GLM-5.3-Flash-exl3`, the one the `exllamav3/` lane pins.
+
+## Native EXL3 Mixed-K2/K3 lane
+
+The `exl3-mixed-k2k3/` lane pins and patches the MIT-licensed upstream ExLlamaV3 runtime:
+
+- Runtime: https://github.com/turboderp-org/exllamav3
+- Version / Commit: `v1.7.0`, commit `1a572759cac402190a9a2b4e0d2cd0bed08c0896`
+- Model repository: `tekosML/GLM-5.3-Flash-EXL3-91GB`
+- Model revision: `fccd22498300804272b6eb7df8e3d4b0b4d4ee67`
+- Patch: `exl3-mixed-k2k3/patches/exllamav3_gb10_glm53.patch` (MIT)

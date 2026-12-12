@@ -34,7 +34,7 @@ for name in ("glm53-tensorfold-cache-equivalence-20261004.json", "glm53-tensorfo
     cases = cases["cases"] if isinstance(cases, dict) else cases
     assert cases and all(case["resumed_equals_fresh"] for case in cases), name
 assert not (ROOT / "assets/glm53-tensorfold-result-card.png").exists()
-assert readme.startswith("# GLM-5.3 Flash M288 Mosaic 12L on one NVIDIA GB10")
+assert readme.startswith("# GLM-5.3 Flash on a single Spark")
 assert "## 2.05 bpw base" not in readme and "32.32" not in readme
 
 mosaic = json.loads((ROOT / "results/glm53-mosaic-decode-20261005.json").read_text())
@@ -173,7 +173,7 @@ for relative in (
     assert not (ROOT / relative).exists(), relative
 
 public_files = [ROOT / "README.md", ROOT / "NOTICE.md"]
-for directory in (ROOT / "assets", ROOT / "gguf", ROOT / "exllamav3", ROOT / "patches", ROOT / "results"):
+for directory in (ROOT / "assets", ROOT / "gguf", ROOT / "exllamav3", ROOT / "exl3-mixed-k2k3", ROOT / "patches", ROOT / "results"):
     public_files.extend(
         path for path in directory.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts and "runtime" not in path.parts and "local" not in path.parts
@@ -195,5 +195,30 @@ for forbidden in (
     "Victor " + "Cruz",
 ):
     assert forbidden.encode() not in all_public, forbidden
+
+
+# Native EXL3 Mixed-K2/K3 GB10 v3.1 lane verification
+k2k3_root = ROOT / "exl3-mixed-k2k3"
+k2k3_readme = (k2k3_root / "README.md").read_text()
+k2k3_patch = k2k3_root / "patches/exllamav3_gb10_glm53.patch"
+k2k3_patch_sha = hashlib.sha256(k2k3_patch.read_bytes()).hexdigest()
+assert k2k3_patch_sha == "6ae1f0ab67b690b198e4399bcfa2640a3206138a0b8d5ad74794c4f9a1e872d4", k2k3_patch_sha
+assert k2k3_patch_sha in k2k3_readme
+assert k2k3_patch_sha in (k2k3_root / "run.sh").read_text()
+assert "1a572759cac402190a9a2b4e0d2cd0bed08c0896" in k2k3_readme
+assert "tekosML/GLM-5.3-Flash-EXL3-91GB" in k2k3_readme
+k2k3_res = json.loads((k2k3_root / "results/exl3-mixed-k2k3-spark.json").read_text())
+assert k2k3_res["schema_version"] == 4
+v31 = k2k3_res["benchmarks_v3_1_audit_fixed"]
+assert v31["decode"]["stride_1"]["greedy"]["mean4"] == 48.49
+assert v31["decode"]["stride_1"]["sampled"]["mean4"] == 43.11
+assert v31["decode"]["stride_0"]["greedy"]["mean4"] == 38.0
+assert v31["decode"]["stride_0"]["sampled"]["mean4"] == 34.98
+assert round(v31["decode"]["stride_1"]["vision_agentic_edit"]["decode_tps"], 2) == 81.37
+assert v31["chunk_ab"]["6144"]["32768"]["prefill_tps"] == 870.8
+assert v31["chunk_ab"]["8192"]["32768"]["prefill_tps"] == 898.3
+for line in (k2k3_root / "SHA256SUMS").read_text().splitlines():
+    digest, rel = line.split(None, 1)
+    assert hashlib.sha256((k2k3_root / rel).read_bytes()).hexdigest() == digest, rel
 
 print("recipe tests passed")

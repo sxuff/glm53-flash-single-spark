@@ -1,0 +1,1679 @@
+diff --git a/exllamav3/cache/recurrent.py b/exllamav3/cache/recurrent.py
+index a4429a1..c52cf91 100644
+--- a/exllamav3/cache/recurrent.py
++++ b/exllamav3/cache/recurrent.py
+@@ -18,15 +18,37 @@ _TRIM_THRESHOLD = 256 * 1024**2
+ _freed_bytes = 0
+ 
+ 
++import os
++
++_DEVICE_POOL_CACHE: dict[int, bool] = {}
++
++def _use_device_pool(src: torch.Tensor) -> bool:
++    if not src.is_cuda:
++        return False
++    env = os.environ.get("EXL3_RECURRENT_DEVICE_POOL")
++    if env is not None:
++        return env not in ("0", "false", "False", "")
++    idx = src.device.index if src.device.index is not None else 0
++    val = _DEVICE_POOL_CACHE.get(idx)
++    if val is None:
++        try:
++            props = torch.cuda.get_device_properties(idx)
++            # On unified-memory integrated GPUs (e.g. NVIDIA GB10 / DGX Spark), CPU and GPU share
++            # one physical DRAM pool: copying checkpoints to pageable CPU memory saves 0 bytes while
++            # stalling prefill with synchronous ~0.3 GB/s DtoH bounce copies (up to 70% of TTFT).
++            val = bool(getattr(props, "is_integrated", 0)) and torch.cuda.device_count() == 1
++        except Exception:
++            val = False
++        _DEVICE_POOL_CACHE[idx] = val
++    return val
++
++
+ class HostPool:
+     """
+-    Reusable host buffers for recurrent checkpoints. A checkpoint is a few dozen multi-MiB tensors with
+-    lifetimes interleaved with everything else the process allocates; allocating them fresh per stash
+-    and freeing them on eviction is exactly the pattern that strands memory in glibc's arenas (the
+-    dynamic mmap threshold moves them into the heap after the first free, and what malloc_trim can
+-    then hand back depends on the allocator and the platform). Buffers are handed out by exact shape
+-    and dtype, returned on eviction, and never freed, so the pool's footprint is bounded by the peak
+-    checkpoint occupancy and the allocator sees no churn at all.
++    Reusable host (or unified-memory device) buffers for recurrent checkpoints. A checkpoint is a few dozen
++    multi-MiB tensors with lifetimes interleaved with everything else the process allocates; allocating them
++    fresh per stash and freeing them on eviction strands memory in glibc's arenas. Buffers are handed out by
++    exact (shape, dtype, device), returned on eviction, and reused with zero allocator churn.
+     """
+ 
+     def __init__(self):
+@@ -36,22 +58,23 @@ class HostPool:
+         # The workers of a pipelined prefill take buffers for their devices' layers
+         self.lock = threading.Lock()
+ 
+-    def take(self, shape, dtype):
+-        key = (tuple(shape), dtype)
++    def take(self, shape, dtype, device = None):
++        dev = torch.device("cpu") if device is None else torch.device(device)
++        key = (tuple(shape), dtype, dev)
+         with self.lock:
+             lst = self.free.get(key)
+             if lst:
+                 self.reused += 1
+                 return lst.pop()
+             self.allocated += 1
+-        return torch.empty(shape, dtype = dtype)
++        return torch.empty(shape, dtype = dtype, device = dev)
+ 
+     def give(self, obj):
+         """Return every tensor inside a stashed structure (dict / list / tuple of tensors) to the pool"""
+         if isinstance(obj, torch.Tensor):
+-            if obj.device.type == "cpu":
++            if obj.device.type in ("cpu", "cuda"):
+                 with self.lock:
+-                    self.free.setdefault((tuple(obj.shape), obj.dtype), []).append(obj)
++                    self.free.setdefault((tuple(obj.shape), obj.dtype, obj.device), []).append(obj)
+         elif isinstance(obj, (list, tuple)):
+             for o in obj:
+                 self.give(o)
+@@ -63,8 +86,12 @@ class HostPool:
+     def release(self):
+         """Drop the idle buffers (idle-transition housekeeping: the ones pruning stranded checkpoints
+         just returned would otherwise hold their RAM for the whole idle period)"""
++        had_cuda = False
+         with self.lock:
++            had_cuda = any(k[2].type == "cuda" for k in self.free)
+             self.free.clear()
++        if had_cuda and torch.cuda.is_available():
++            torch.cuda.empty_cache()
+ 
+ 
+ host_pool = HostPool()
+@@ -75,7 +102,11 @@ def mp_host_pool_release(local_context: dict):
+ 
+ 
+ def host_copy(src: torch.Tensor) -> torch.Tensor:
+-    """Copy a device tensor (any strides) into a pooled host buffer; the stash-side replacement for .cpu()"""
++    """Copy a device tensor into a pooled checkpoint buffer (on-device async DtoD on unified-memory GPUs)."""
++    if _use_device_pool(src):
++        dst = host_pool.take(src.shape, src.dtype, device = src.device)
++        dst.copy_(src, non_blocking = True)
++        return dst
+     dst = host_pool.take(src.shape, src.dtype)
+     dst.copy_(src)
+     return dst
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 1f1634b..1021ede 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -305,8 +305,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.def("causal_conv1d_into_stack", &causal_conv1d_into_stack, "causal_conv1d_into_stack",
+           py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg("push_slot"), py::arg("state_offset") = 0);
+     m.def("gdn_ba_gemv", &gdn_ba_gemv, "gdn_ba_gemv");
++    m.def("gdn_ba_gemv_3x", [](const at::Tensor& x, const at::Tensor& w0, const at::Tensor& w1, const at::Tensor& w2,
++                               at::Tensor& y0, at::Tensor& y1, at::Tensor& y2)
++        { gdn_ba_gemv_3x_gr(x, w0, w1, w2, y0, y1, y2, nullptr); }, "gdn_ba_gemv_3x");
+     m.def("gdn_lowrank_gemv_f", [](const at::Tensor& x, const at::Tensor& w_t, at::Tensor& y)
+         { gdn_lowrank_gemv_f_gr(x, w_t, y, nullptr); }, "gdn_lowrank_gemv_f");
++    m.def("gdn_lowrank_gemv_f_2x", [](const at::Tensor& x0, const at::Tensor& w0, at::Tensor& y0,
++                                      const at::Tensor& x1, const at::Tensor& w1, at::Tensor& y1)
++        { gdn_lowrank_gemv_f_2x_gr(x0, w0, y0, x1, w1, y1, nullptr); }, "gdn_lowrank_gemv_f_2x");
+     m.def("kda_gate_op", [](const at::Tensor& qkv, const at::Tensor& b, const at::Tensor& f,
+                             const at::Tensor& dt_bias, const at::Tensor& a_log,
+                             at::Tensor& mixed_qkv, at::Tensor& beta, at::Tensor& g,
+diff --git a/exllamav3/exllamav3_ext/gdn.cu b/exllamav3/exllamav3_ext/gdn.cu
+index e6727cb..294f141 100644
+--- a/exllamav3/exllamav3_ext/gdn.cu
++++ b/exllamav3/exllamav3_ext/gdn.cu
+@@ -792,40 +792,47 @@ __device__ __forceinline__ void scan_body_128
+         const bfloat16* gl_k = mixed_qkv + (num_k_heads + k_head) * HEAD_DIM;
+         const bfloat16* gl_v = mixed_qkv + (2 * num_k_heads * HEAD_DIM) + head * HEAD_DIM + v_start;
+ 
+-        float q = __bfloat162float(gl_q[t]);
+-        float k = __bfloat162float(gl_k[t]);
+-
+-        float sumq = q * q;
+-        float sumk = k * k;
+-        #pragma unroll
+-        for(int offset = 16; offset > 0; offset /= 2)
+-        {
+-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+-            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+-        }
+-        if (lane == 0)
++        float q = 0.0f;
++        float k = 0.0f;
++        if (bt == 0)
+         {
+-            sh_red[0][warp] = sumq;
+-            sh_red[1][warp] = sumk;
++            q = __bfloat162float(gl_q[t]);
++            k = __bfloat162float(gl_k[t]);
++
++            float sumq = q * q;
++            float sumk = k * k;
++            #pragma unroll
++            for(int offset = 16; offset > 0; offset /= 2)
++            {
++                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
++                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
++            }
++            if (lane == 0)
++            {
++                sh_red[0][warp] = sumq;
++                sh_red[1][warp] = sumk;
++            }
+         }
+         __syncthreads();
+ 
+-        sumq = lane < HEAD_DIM / 32 ? sh_red[0][lane] : 0.0f;
+-        sumk = lane < HEAD_DIM / 32 ? sh_red[1][lane] : 0.0f;
+-        #pragma unroll
+-        for(int offset = 16; offset > 0; offset /= 2)
++        if (bt == 0)
+         {
+-            sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
+-            sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
+-        }
+-
+-        q = q * rsqrtf(sumq + 1e-6f);
+-        k = k * rsqrtf(sumk + 1e-6f);
+-        sh_k[t] = k;
+-        sh_q[t] = q;
+-        if constexpr (CHANNELWISE)
+-            sh_g[t] = __expf(g[head * HEAD_DIM + t]);
++            float sumq = lane < HEAD_DIM / 32 ? sh_red[0][lane] : 0.0f;
++            float sumk = lane < HEAD_DIM / 32 ? sh_red[1][lane] : 0.0f;
++            #pragma unroll
++            for(int offset = 16; offset > 0; offset /= 2)
++            {
++                sumq += __shfl_xor_sync(0xffffffff, sumq, offset);
++                sumk += __shfl_xor_sync(0xffffffff, sumk, offset);
++            }
+ 
++            q = q * rsqrtf(sumq + 1e-6f);
++            k = k * rsqrtf(sumk + 1e-6f);
++            sh_k[t] = k;
++            sh_q[t] = q;
++            if constexpr (CHANNELWISE)
++                sh_g[t] = __expf(g[head * HEAD_DIM + t]);
++        }
+         __syncthreads();
+ 
+         if (t < V_CHUNK_DIM)
+@@ -1102,7 +1109,20 @@ void cuda_recurrent_gated_delta_rule_gr
+         TORCH_CHECK(slots_in.value().device() == mixed_qkv.device(), "slots_in must be on the same device as mixed_qkv");
+     }
+ 
+-    int v_split = (bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
++    static int env_vsplit = []() {
++        const char* s = std::getenv("EXL3_GDN_VSPLIT");
++        if (!s) return 0;
++        int v = std::atoi(s);
++        return (v == 1 || v == 2 || v == 4) ? v : 0;
++    }();
++    int v_split = 1;
++    if (bsz == 1 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64)
++    {
++        if (env_vsplit > 0 && (k_head_dim == 128 || env_vsplit != 2))
++            v_split = env_vsplit;
++        else
++            v_split = (k_head_dim == 128 && num_v_heads >= 48) ? 1 : 4;
++    }
+     TORCH_CHECK(v_head_dim % v_split == 0, "v_head_dim must be divisible by v_split");
+ 
+     // Empty batch, sequence or v heads: no step to take, state untouched
+@@ -1157,21 +1177,24 @@ void cuda_recurrent_gated_delta_rule_gr
+     {
+         if (!history)
+         {
+-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
+-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
++            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, true)
++            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 2, true)
++            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, true)
+         }
+         else
+         {
+-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
+-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
++            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, true)
++            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 2, true)
++            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, true)
+         }
+     }
+     else if (!history)
+     {
+         if (k_head_dim == 128 && v_head_dim == 128)
+         {
+-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
+-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
++            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 4, false)
++            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 2, false)
++            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_INPLACE, 1, false)
+         }
+         else if (threads.x <= 128)
+         {
+@@ -1186,8 +1209,9 @@ void cuda_recurrent_gated_delta_rule_gr
+     {
+         if (k_head_dim == 128 && v_head_dim == 128)
+         {
+-            if (v_split == 4) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
+-            else              LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
++            if (v_split == 4)      LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 4, false)
++            else if (v_split == 2) LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 2, false)
++            else                   LAUNCH_RULE(cuda_recurrent_gated_delta_rule_kernel_128, SCAN_SPEC, 1, false)
+         }
+         else if (threads.x <= 128)
+         {
+@@ -2387,6 +2411,227 @@ void gdn_ba_gemv_gr
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
++// Fused 3-projection fp16 GEMV sharing a single input x (KDA b_proj + f_a_proj + g_a_proj).
++// Launches one unified grid of (n0 + n1 + n2) blocks, eliminating 2x kernel tail waves per KDA
++// layer while keeping bit-identical ba_dot8 reduction order and exactly one GP_gdn_ba_x param.
++template <int rows>
++__global__ __launch_bounds__(BA_GEMV_WARPS * 32)
++void gdn_ba_gemv_3x_rows_kernel
++(
++    const half* __restrict__ x,                 // [rows, k] (graph param 0)
++    const half* __restrict__ w0_t,              // [n0, k]
++    const half* __restrict__ w1_t,              // [n1, k]
++    const half* __restrict__ w2_t,              // [n2, k]
++    float* __restrict__ y0,                     // [rows, n0]
++    float* __restrict__ y1,                     // [rows, n1]
++    float* __restrict__ y2,                     // [rows, n2]
++    const int k,
++    const int n0,
++    const int n1,
++    const int n2
++)
++{
++    __shared__ float partial[BA_GEMV_WARPS][rows];
++    int bid = blockIdx.x;
++    const half* w_t;
++    float* y;
++    int col, n;
++    if (bid < n0)
++    {
++        w_t = w0_t; y = y0; col = bid; n = n0;
++    }
++    else if (bid < n0 + n1)
++    {
++        w_t = w1_t; y = y1; col = bid - n0; n = n1;
++    }
++    else
++    {
++        w_t = w2_t; y = y2; col = bid - n0 - n1; n = n2;
++    }
++
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int k8 = k / 8;
++    const uint4* w8 = (const uint4*) (w_t + (size_t) col * k);
++    const uint4* x8 = (const uint4*) x;
++
++    float acc[rows];
++    #pragma unroll
++    for (int r = 0; r < rows; ++r) acc[r] = 0.0f;
++
++    for (int j = threadIdx.x; j < k8; j += BA_GEMV_WARPS * 32)
++    {
++        const uint4 w = w8[j];
++        #pragma unroll
++        for (int r = 0; r < rows; ++r) acc[r] = ba_dot8(x8[(size_t) r * k8 + j], w, acc[r]);
++    }
++
++    #pragma unroll
++    for (int r = 0; r < rows; ++r)
++    {
++        float v = acc[r];
++        for (int offset = 16; offset > 0; offset >>= 1)
++            v += __shfl_down_sync(0xffffffff, v, offset);
++        if (lane == 0) partial[warp][r] = v;
++    }
++    __syncthreads();
++
++    if (threadIdx.x < rows)
++    {
++        const int r = threadIdx.x;
++        float v = 0.0f;
++        #pragma unroll
++        for (int i = 0; i < BA_GEMV_WARPS; ++i) v += partial[i][r];
++        y[(size_t) r * n + col] = v;
++    }
++}
++
++__global__ __launch_bounds__(BA_GEMV_WARPS * 32)
++void gdn_ba_gemv_3x_fallback_kernel
++(
++    const half* __restrict__ x,                 // [rows, k] (graph param 0)
++    const half* __restrict__ w0_t,
++    const half* __restrict__ w1_t,
++    const half* __restrict__ w2_t,
++    float* __restrict__ y0,
++    float* __restrict__ y1,
++    float* __restrict__ y2,
++    const int k,
++    const int n0,
++    const int n1,
++    const int n2
++)
++{
++    int warp = threadIdx.x / 32;
++    int lane = threadIdx.x % 32;
++    int gid = blockIdx.x * BA_GEMV_WARPS + warp;
++    int total_n = n0 + n1 + n2;
++    if (gid >= total_n) return;
++    int r = blockIdx.y;
++
++    const half* w_t;
++    float* y;
++    int col, n;
++    if (gid < n0)           { w_t = w0_t; y = y0; col = gid; n = n0; }
++    else if (gid < n0 + n1) { w_t = w1_t; y = y1; col = gid - n0; n = n1; }
++    else                    { w_t = w2_t; y = y2; col = gid - n0 - n1; n = n2; }
++
++    const half2* x2 = (const half2*) (x + (size_t) r * k);
++    const half2* w2 = (const half2*) (w_t + (size_t) col * k);
++
++    float sum = 0.0f;
++    for (int j = lane; j < k / 2; j += 32)
++    {
++        float2 xf = __half22float2(x2[j]);
++        float2 wf = __half22float2(w2[j]);
++        sum = fmaf(xf.x, wf.x, sum);
++        sum = fmaf(xf.y, wf.y, sum);
++    }
++
++    for (int offset = 16; offset > 0; offset >>= 1)
++        sum += __shfl_down_sync(0xffffffff, sum, offset);
++
++    if (lane == 0)
++        y[(size_t) r * n + col] = sum;
++}
++
++template <int r>
++static bool ba_gemv_3x_rows_try
++(
++    const half* x, const half* w0, const half* w1, const half* w2,
++    float* y0, float* y1, float* y2,
++    int rows, int k, int n0, int n1, int n2,
++    cudaStream_t stream, Graph* graph
++)
++{
++    if constexpr (r > BA_GEMV_ROWS_MAX)
++        return false;
++    else
++    {
++        if (rows != r)
++            return ba_gemv_3x_rows_try<r + 1>(x, w0, w1, w2, y0, y1, y2, rows, k, n0, n1, n2, stream, graph);
++        gdn_ba_gemv_3x_rows_kernel<r><<<n0 + n1 + n2, BA_GEMV_WARPS * 32, 0, stream>>>
++            (x, w0, w1, w2, y0, y1, y2, k, n0, n1, n2);
++        if (graph)
++        {
++            graph->record_param((void*) &gdn_ba_gemv_3x_rows_kernel<r>, GP_gdn_ba_x, 0);
++            graph->record_param((void*) &gdn_ba_gemv_3x_rows_kernel<r>, GP_end, 0);
++        }
++        return true;
++    }
++}
++
++void gdn_ba_gemv_3x_gr
++(
++    const at::Tensor& x,
++    const at::Tensor& w0_t,
++    const at::Tensor& w1_t,
++    const at::Tensor& w2_t,
++    at::Tensor& y0,
++    at::Tensor& y1,
++    at::Tensor& y2,
++    Graph* graph
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(x.device());
++    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
++
++    TORCH_CHECK_DTYPE(x, kHalf);
++    TORCH_CHECK_DTYPE(w0_t, kHalf);
++    TORCH_CHECK_DTYPE(w1_t, kHalf);
++    TORCH_CHECK_DTYPE(w2_t, kHalf);
++    TORCH_CHECK_DTYPE(y0, kFloat);
++    TORCH_CHECK_DTYPE(y1, kFloat);
++    TORCH_CHECK_DTYPE(y2, kFloat);
++
++    int k = x.size(-1);
++    int n0 = w0_t.size(0);
++    int n1 = w1_t.size(0);
++    int n2 = w2_t.size(0);
++    int rows = 1;
++    for (int i = 0; i < x.dim() - 1; ++i) rows *= (int) x.size(i);
++
++    TORCH_CHECK(w0_t.dim() == 2 && w0_t.size(1) == k, "gdn_ba_gemv_3x: w0_t must be [n0, k]");
++    TORCH_CHECK(w1_t.dim() == 2 && w1_t.size(1) == k, "gdn_ba_gemv_3x: w1_t must be [n1, k]");
++    TORCH_CHECK(w2_t.dim() == 2 && w2_t.size(1) == k, "gdn_ba_gemv_3x: w2_t must be [n2, k]");
++    TORCH_CHECK(y0.numel() == (int64_t) rows * n0 && y1.numel() == (int64_t) rows * n1 && y2.numel() == (int64_t) rows * n2,
++                "gdn_ba_gemv_3x: output shape mismatch");
++    TORCH_CHECK(x.is_contiguous() && w0_t.is_contiguous() && w1_t.is_contiguous() && w2_t.is_contiguous() &&
++                y0.is_contiguous() && y1.is_contiguous() && y2.is_contiguous(),
++                "gdn_ba_gemv_3x: tensors must be contiguous");
++    TORCH_CHECK(k % 2 == 0, "gdn_ba_gemv_3x: k must be even");
++    uintptr_t ptr_or = (uintptr_t) x.data_ptr() | (uintptr_t) w0_t.data_ptr() |
++                       (uintptr_t) w1_t.data_ptr() | (uintptr_t) w2_t.data_ptr();
++    TORCH_CHECK((ptr_or & 3) == 0, "gdn_ba_gemv_3x: inputs must be 4-byte aligned");
++
++    if (rows == 0 || (n0 + n1 + n2) == 0) return;
++
++    if (k % 8 == 0 && (ptr_or & 15) == 0 &&
++        ba_gemv_3x_rows_try<1>(
++            (const half*) x.data_ptr(),
++            (const half*) w0_t.data_ptr(), (const half*) w1_t.data_ptr(), (const half*) w2_t.data_ptr(),
++            (float*) y0.data_ptr(), (float*) y1.data_ptr(), (float*) y2.data_ptr(),
++            rows, k, n0, n1, n2, stream, graph))
++    {
++        cuda_check(cudaPeekAtLastError());
++        return;
++    }
++
++    dim3 blocks(CEIL_DIVIDE(n0 + n1 + n2, BA_GEMV_WARPS), rows);
++    gdn_ba_gemv_3x_fallback_kernel<<<blocks, BA_GEMV_WARPS * 32, 0, stream>>>(
++        (const half*) x.data_ptr(),
++        (const half*) w0_t.data_ptr(), (const half*) w1_t.data_ptr(), (const half*) w2_t.data_ptr(),
++        (float*) y0.data_ptr(), (float*) y1.data_ptr(), (float*) y2.data_ptr(),
++        k, n0, n1, n2
++    );
++    if (graph)
++    {
++        graph->record_param((void*) &gdn_ba_gemv_3x_fallback_kernel, GP_gdn_ba_x, 0);
++        graph->record_param((void*) &gdn_ba_gemv_3x_fallback_kernel, GP_end, 0);
++    }
++    cuda_check(cudaPeekAtLastError());
++}
++
+ #define LR_GEMV_WARPS 8
+ 
+ // Float-input fp16-weight GEMV for the KDA low-rank second stages (f_b/g_b): x is a graph
+@@ -2421,6 +2666,162 @@ void gdn_lowrank_gemv_f_kernel
+         y[(size_t) r * n + row] = sum;
+ }
+ 
++template <int ROWS>
++__global__ __launch_bounds__(LR_GEMV_WARPS * 32)
++void gdn_lowrank_gemv_f_vec4_kernel
++(
++    const float* __restrict__ x,                // [ROWS, k]
++    const half* __restrict__ w_t,               // [n, k]
++    float* __restrict__ y,                      // [ROWS, n]
++    const int k,
++    const int n
++)
++{
++    int warp = threadIdx.x >> 5;
++    int lane = threadIdx.x & 31;
++    int row = blockIdx.x * LR_GEMV_WARPS + warp;
++    if (row >= n) return;
++
++    const half* wr = w_t + (size_t) row * k;
++    float sum[ROWS];
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r) sum[r] = 0.0f;
++
++    const int k4 = k >> 2;
++    const uint2* wr4 = (const uint2*) wr;
++    for (int j4 = lane; j4 < k4; j4 += 32)
++    {
++        uint2 wu = __ldg(wr4 + j4);
++        half2 h01 = *reinterpret_cast<const half2*>(&wu.x);
++        half2 h23 = *reinterpret_cast<const half2*>(&wu.y);
++        float w0 = __low2float(h01);
++        float w1 = __high2float(h01);
++        float w2 = __low2float(h23);
++        float w3 = __high2float(h23);
++        #pragma unroll
++        for (int r = 0; r < ROWS; ++r)
++        {
++            float4 xv = ((const float4*) (x + (size_t) r * k))[j4];
++            sum[r] = fmaf(xv.x, w0, sum[r]);
++            sum[r] = fmaf(xv.y, w1, sum[r]);
++            sum[r] = fmaf(xv.z, w2, sum[r]);
++            sum[r] = fmaf(xv.w, w3, sum[r]);
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r)
++    {
++        for (int offset = 16; offset > 0; offset >>= 1)
++            sum[r] += __shfl_down_sync(0xffffffff, sum[r], offset);
++        if (lane == 0)
++            y[(size_t) r * n + row] = sum[r];
++    }
++}
++
++template <int ROWS>
++__global__ __launch_bounds__(LR_GEMV_WARPS * 32)
++void gdn_lowrank_gemv_f_vec8_kernel
++(
++    const float* __restrict__ x,                // [ROWS, k]
++    const half* __restrict__ w_t,               // [n, k]
++    float* __restrict__ y,                      // [ROWS, n]
++    const int k,
++    const int n
++)
++{
++    // Stage x [ROWS, k] into shared memory once per block (k <= 256, max 8 KB for ROWS = 8).
++    __shared__ float4 sh_x[ROWS * 64];          // 64 float4 = 256 floats per row
++    const int k4 = k >> 2;
++    const int total_f4 = ROWS * k4;
++    const float4* x4 = (const float4*) x;
++    for (int idx = threadIdx.x; idx < total_f4; idx += LR_GEMV_WARPS * 32)
++        sh_x[idx] = x4[idx];
++    __syncthreads();
++
++    // 8 half-warps per block (16 lanes each); each half-warp computes 2 output rows in parallel
++    // (16 rows per block) with 16-byte uint4 weight loads (8 halfs per lane -> 128 per half-warp).
++    const int hw = threadIdx.x >> 4;
++    const int lane16 = threadIdx.x & 15;
++    const int row0 = (blockIdx.x * (LR_GEMV_WARPS * 2) + hw) * 2;
++    const int row1 = row0 + 1;
++    if (row0 >= n) return;
++    const bool has1 = row1 < n;
++
++    const int k8 = k >> 3;
++    const uint4* w0_8 = (const uint4*) (w_t + (size_t) row0 * k);
++    const uint4* w1_8 = has1 ? (const uint4*) (w_t + (size_t) row1 * k) : nullptr;
++
++    float sum0[ROWS];
++    float sum1[ROWS];
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r)
++    {
++        sum0[r] = 0.0f;
++        sum1[r] = 0.0f;
++    }
++
++    for (int j8 = lane16; j8 < k8; j8 += 16)
++    {
++        uint4 u0 = __ldg(w0_8 + j8);
++        uint4 u1 = has1 ? __ldg(w1_8 + j8) : make_uint4(0, 0, 0, 0);
++
++        float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&u0.x));
++        float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&u0.y));
++        float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&u0.z));
++        float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&u0.w));
++
++        float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&u1.x));
++        float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&u1.y));
++        float2 b2 = __half22float2(*reinterpret_cast<const half2*>(&u1.z));
++        float2 b3 = __half22float2(*reinterpret_cast<const half2*>(&u1.w));
++
++        #pragma unroll
++        for (int r = 0; r < ROWS; ++r)
++        {
++            float4 xlo = sh_x[r * k4 + j8 * 2];
++            float4 xhi = sh_x[r * k4 + j8 * 2 + 1];
++
++            sum0[r] = fmaf(xlo.x, a0.x, sum0[r]);
++            sum0[r] = fmaf(xlo.y, a0.y, sum0[r]);
++            sum0[r] = fmaf(xlo.z, a1.x, sum0[r]);
++            sum0[r] = fmaf(xlo.w, a1.y, sum0[r]);
++            sum0[r] = fmaf(xhi.x, a2.x, sum0[r]);
++            sum0[r] = fmaf(xhi.y, a2.y, sum0[r]);
++            sum0[r] = fmaf(xhi.z, a3.x, sum0[r]);
++            sum0[r] = fmaf(xhi.w, a3.y, sum0[r]);
++
++            if (has1)
++            {
++                sum1[r] = fmaf(xlo.x, b0.x, sum1[r]);
++                sum1[r] = fmaf(xlo.y, b0.y, sum1[r]);
++                sum1[r] = fmaf(xlo.z, b1.x, sum1[r]);
++                sum1[r] = fmaf(xlo.w, b1.y, sum1[r]);
++                sum1[r] = fmaf(xhi.x, b2.x, sum1[r]);
++                sum1[r] = fmaf(xhi.y, b2.y, sum1[r]);
++                sum1[r] = fmaf(xhi.z, b3.x, sum1[r]);
++                sum1[r] = fmaf(xhi.w, b3.y, sum1[r]);
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r)
++    {
++        for (int offset = 8; offset > 0; offset >>= 1)
++        {
++            sum0[r] += __shfl_down_sync(0xffffffff, sum0[r], offset, 16);
++            if (has1)
++                sum1[r] += __shfl_down_sync(0xffffffff, sum1[r], offset, 16);
++        }
++        if (lane16 == 0)
++        {
++            y[(size_t) r * n + row0] = sum0[r];
++            if (has1) y[(size_t) r * n + row1] = sum1[r];
++        }
++    }
++}
++
+ void gdn_lowrank_gemv_f_gr
+ (
+     const at::Tensor& x,            // [.., k] float
+@@ -2446,6 +2847,71 @@ void gdn_lowrank_gemv_f_gr
+     // No rows or outputs: nothing to do. k = 0 runs: the kernel writes the empty sum (0)
+     if (rows == 0 || n == 0) return;
+ 
++    const float* xp = (const float*) x.data_ptr();
++    const half* wp = (const half*) w_t.data_ptr();
++    float* yp = (float*) y.data_ptr();
++
++    static int env_lr_vec8 = []() {
++        const char* s = std::getenv("EXL3_GDN_LR_VEC8");
++        return s ? std::atoi(s) : 0;
++    }();
++    // Fast 16-byte uint4 16-lane half-warp kernel with SMEM-staged x and 2-row MLP per half-warp.
++    // Eliminates the 1-iteration uint2 latency bottleneck at k = 128 (f_b / g_b) and handles
++    // arbitrary rows > 8 by tiling in chunks of 8 with zero scalar fallback.
++    const bool vec8 = env_lr_vec8 && (k > 0) && (k % 8 == 0) && (k <= 256) &&
++                      ((((uintptr_t) xp) & 15) == 0) &&
++                      ((((uintptr_t) wp) & 15) == 0);
++    if (vec8)
++    {
++        dim3 blocks(CEIL_DIVIDE(n, LR_GEMV_WARPS * 4));
++        for (int r0 = 0; r0 < rows; r0 += 8)
++        {
++            int rc = MIN(8, rows - r0);
++            const float* xr = xp + (size_t) r0 * k;
++            float* yr = yp + (size_t) r0 * n;
++            switch (rc)
++            {
++                case 1: gdn_lowrank_gemv_f_vec8_kernel<1><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 2: gdn_lowrank_gemv_f_vec8_kernel<2><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 3: gdn_lowrank_gemv_f_vec8_kernel<3><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 4: gdn_lowrank_gemv_f_vec8_kernel<4><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 5: gdn_lowrank_gemv_f_vec8_kernel<5><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 6: gdn_lowrank_gemv_f_vec8_kernel<6><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 7: gdn_lowrank_gemv_f_vec8_kernel<7><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 8: gdn_lowrank_gemv_f_vec8_kernel<8><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++            }
++        }
++        cuda_check(cudaPeekAtLastError());
++        return;
++    }
++
++    const bool vec4 = (k % 4 == 0) &&
++                      ((((uintptr_t) xp) & 15) == 0) &&
++                      ((((uintptr_t) wp) & 7) == 0);
++    if (vec4)
++    {
++        dim3 blocks(CEIL_DIVIDE(n, LR_GEMV_WARPS));
++        for (int r0 = 0; r0 < rows; r0 += 8)
++        {
++            int rc = MIN(8, rows - r0);
++            const float* xr = xp + (size_t) r0 * k;
++            float* yr = yp + (size_t) r0 * n;
++            switch (rc)
++            {
++                case 1: gdn_lowrank_gemv_f_vec4_kernel<1><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 2: gdn_lowrank_gemv_f_vec4_kernel<2><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 3: gdn_lowrank_gemv_f_vec4_kernel<3><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 4: gdn_lowrank_gemv_f_vec4_kernel<4><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 5: gdn_lowrank_gemv_f_vec4_kernel<5><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 6: gdn_lowrank_gemv_f_vec4_kernel<6><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 7: gdn_lowrank_gemv_f_vec4_kernel<7><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++                case 8: gdn_lowrank_gemv_f_vec4_kernel<8><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(xr, wp, yr, k, n); break;
++            }
++        }
++        cuda_check(cudaPeekAtLastError());
++        return;
++    }
++
+     dim3 blocks(CEIL_DIVIDE(n, LR_GEMV_WARPS), rows);
+     gdn_lowrank_gemv_f_kernel<<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>
+     (
+@@ -2457,6 +2923,144 @@ void gdn_lowrank_gemv_f_gr
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
++// Fused 2-projection float-input fp16-weight GEMV (KDA f_b_proj + g_b_proj) in one launch.
++// Eliminates 34 kernel launches/step with bit-identical vec4 arithmetic.
++template <int ROWS>
++__global__ __launch_bounds__(LR_GEMV_WARPS * 32)
++void gdn_lowrank_gemv_f_2x_vec4_kernel
++(
++    const float* __restrict__ x0,               // [ROWS, k]
++    const half* __restrict__ w0_t,              // [n0, k]
++    float* __restrict__ y0,                     // [ROWS, n0]
++    const float* __restrict__ x1,               // [ROWS, k]
++    const half* __restrict__ w1_t,              // [n1, k]
++    float* __restrict__ y1,                     // [ROWS, n1]
++    const int k,
++    const int n0,
++    const int n1
++)
++{
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int gid = blockIdx.x * LR_GEMV_WARPS + warp;
++    if (gid >= n0 + n1) return;
++
++    const bool second = gid >= n0;
++    const float* x = second ? x1 : x0;
++    const half* w_t = second ? w1_t : w0_t;
++    float* y = second ? y1 : y0;
++    const int row = second ? (gid - n0) : gid;
++    const int n = second ? n1 : n0;
++
++    const half* wr = w_t + (size_t) row * k;
++    float sum[ROWS];
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r) sum[r] = 0.0f;
++
++    const int k4 = k >> 2;
++    const uint2* wr4 = (const uint2*) wr;
++    for (int j4 = lane; j4 < k4; j4 += 32)
++    {
++        uint2 wu = __ldg(wr4 + j4);
++        half2 h01 = *reinterpret_cast<const half2*>(&wu.x);
++        half2 h23 = *reinterpret_cast<const half2*>(&wu.y);
++        float w0 = __low2float(h01);
++        float w1 = __high2float(h01);
++        float w2 = __low2float(h23);
++        float w3 = __high2float(h23);
++        #pragma unroll
++        for (int r = 0; r < ROWS; ++r)
++        {
++            float4 xv = ((const float4*) (x + (size_t) r * k))[j4];
++            sum[r] = fmaf(xv.x, w0, sum[r]);
++            sum[r] = fmaf(xv.y, w1, sum[r]);
++            sum[r] = fmaf(xv.z, w2, sum[r]);
++            sum[r] = fmaf(xv.w, w3, sum[r]);
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < ROWS; ++r)
++    {
++        for (int offset = 16; offset > 0; offset >>= 1)
++            sum[r] += __shfl_down_sync(0xffffffff, sum[r], offset);
++        if (lane == 0)
++            y[(size_t) r * n + row] = sum[r];
++    }
++}
++
++void gdn_lowrank_gemv_f_2x_gr
++(
++    const at::Tensor& x0,
++    const at::Tensor& w0_t,
++    at::Tensor& y0,
++    const at::Tensor& x1,
++    const at::Tensor& w1_t,
++    at::Tensor& y1,
++    Graph* graph
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(x0.device());
++    cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
++
++    TORCH_CHECK_DTYPE(x0, kFloat); TORCH_CHECK_DTYPE(w0_t, kHalf); TORCH_CHECK_DTYPE(y0, kFloat);
++    TORCH_CHECK_DTYPE(x1, kFloat); TORCH_CHECK_DTYPE(w1_t, kHalf); TORCH_CHECK_DTYPE(y1, kFloat);
++
++    int k = x0.size(-1);
++    int n0 = w0_t.size(0);
++    int n1 = w1_t.size(0);
++    int rows = 1;
++    for (int i = 0; i < x0.dim() - 1; ++i) rows *= (int) x0.size(i);
++
++    const bool fast_ok = (x1.size(-1) == k) &&
++                         (x0.numel() == x1.numel()) &&
++                         (w0_t.dim() == 2 && w0_t.size(1) == k) &&
++                         (w1_t.dim() == 2 && w1_t.size(1) == k) &&
++                         (y0.numel() == (int64_t) rows * n0) &&
++                         (y1.numel() == (int64_t) rows * n1) &&
++                         x0.is_contiguous() && w0_t.is_contiguous() && y0.is_contiguous() &&
++                         x1.is_contiguous() && w1_t.is_contiguous() && y1.is_contiguous() &&
++                         (k % 4 == 0) &&
++                         ((((uintptr_t) x0.data_ptr() | (uintptr_t) x1.data_ptr()) & 15) == 0) &&
++                         ((((uintptr_t) w0_t.data_ptr() | (uintptr_t) w1_t.data_ptr()) & 7) == 0);
++    if (rows == 0 || (n0 + n1) == 0) return;
++
++    if (fast_ok)
++    {
++        dim3 blocks(CEIL_DIVIDE(n0 + n1, LR_GEMV_WARPS));
++        const float* x0p = (const float*) x0.data_ptr();
++        const half* w0p = (const half*) w0_t.data_ptr();
++        float* y0p = (float*) y0.data_ptr();
++        const float* x1p = (const float*) x1.data_ptr();
++        const half* w1p = (const half*) w1_t.data_ptr();
++        float* y1p = (float*) y1.data_ptr();
++        for (int r0 = 0; r0 < rows; r0 += 8)
++        {
++            int rc = MIN(8, rows - r0);
++            const float* x0r = x0p + (size_t) r0 * k;
++            float* y0r = y0p + (size_t) r0 * n0;
++            const float* x1r = x1p + (size_t) r0 * k;
++            float* y1r = y1p + (size_t) r0 * n1;
++            switch (rc)
++            {
++                case 1: gdn_lowrank_gemv_f_2x_vec4_kernel<1><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 2: gdn_lowrank_gemv_f_2x_vec4_kernel<2><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 3: gdn_lowrank_gemv_f_2x_vec4_kernel<3><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 4: gdn_lowrank_gemv_f_2x_vec4_kernel<4><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 5: gdn_lowrank_gemv_f_2x_vec4_kernel<5><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 6: gdn_lowrank_gemv_f_2x_vec4_kernel<6><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 7: gdn_lowrank_gemv_f_2x_vec4_kernel<7><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++                case 8: gdn_lowrank_gemv_f_2x_vec4_kernel<8><<<blocks, LR_GEMV_WARPS * 32, 0, stream>>>(x0r, w0p, y0r, x1r, w1p, y1r, k, n0, n1); break;
++            }
++        }
++        cuda_check(cudaPeekAtLastError());
++        return;
++    }
++
++    gdn_lowrank_gemv_f_gr(x0, w0_t, y0, graph);
++    gdn_lowrank_gemv_f_gr(x1, w1_t, y1, graph);
++}
++
+ 
+ // KDA gate op: transpose/cast qkv to the conv layout, beta = sigmoid(b), per-channel log
+ // decay from the low-rank forget path. All inputs/outputs are graph statics
+@@ -2678,14 +3282,28 @@ void batched_scan_replay
+     bool mamba2 = kind == 1;
+     bool channelwise = kind == 2;
+     float scale = 1.0f / sqrtf(k_head_dim);
+-    // One job per block.x; the batch rows of a single sequence replay serially per layer, so the
+-    // v-split that keeps bsz = 1 passes occupied applies here as well
+-    int v_split = (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64) ? 4 : 1;
+-    dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+-
++    static int env_replay_vsplit = []() {
++        const char* s = std::getenv("EXL3_GDN_REPLAY_VSPLIT");
++        if (!s) return 0;
++        int v = std::atoi(s);
++        return (v == 1 || v == 2 || v == 4) ? v : 0;
++    }();
+     for (size_t base = 0; base < jobs.size(); base += REPLAY_MAX_JOBS)
+     {
+         int n = (int) MIN(jobs.size() - base, (size_t) REPLAY_MAX_JOBS);
++        // When n * num_v_heads already saturates all SMs (e.g. 34 KDA layers x 64 heads = 2176 CTAs),
++        // v_split = 1 achieves 100% active thread utilization and 4x less redundant q/k/g norm work.
++        int v_split = 1;
++        if (!mamba2 && k_head_dim <= 128 && v_head_dim == 128 && num_v_heads <= 64)
++        {
++            if (env_replay_vsplit > 0 && (k_head_dim == 128 || env_replay_vsplit != 2))
++                v_split = env_replay_vsplit;
++            else if (n * num_v_heads >= 128)
++                v_split = 1;
++            else
++                v_split = (k_head_dim == 128) ? 2 : 4;
++        }
++        dim3 threads(MAX(k_head_dim, v_head_dim / v_split), SUBK);
+         ScanReplayJobBatch batch;
+         batch.num_jobs = n;
+         for (int i = 0; i < n; ++i)
+@@ -2710,8 +3328,9 @@ void batched_scan_replay
+         }
+         if (channelwise)
+         {
+-            if (v_split == 4) LAUNCH_REPLAY_128(4, true)
+-            else              LAUNCH_REPLAY_128(1, true)
++            if (v_split == 4)      LAUNCH_REPLAY_128(4, true)
++            else if (v_split == 2) LAUNCH_REPLAY_128(2, true)
++            else                   LAUNCH_REPLAY_128(1, true)
+         }
+         else if (mamba2)
+         {
+@@ -2721,8 +3340,9 @@ void batched_scan_replay
+         }
+         else if (k_head_dim == 128 && v_head_dim == 128)
+         {
+-            if (v_split == 4) LAUNCH_REPLAY_128(4, false)
+-            else              LAUNCH_REPLAY_128(1, false)
++            if (v_split == 4)      LAUNCH_REPLAY_128(4, false)
++            else if (v_split == 2) LAUNCH_REPLAY_128(2, false)
++            else                   LAUNCH_REPLAY_128(1, false)
+         }
+         else if (threads.x <= 128)
+         {
+diff --git a/exllamav3/exllamav3_ext/gdn.cuh b/exllamav3/exllamav3_ext/gdn.cuh
+index ddc498f..d688b90 100644
+--- a/exllamav3/exllamav3_ext/gdn.cuh
++++ b/exllamav3/exllamav3_ext/gdn.cuh
+@@ -214,6 +214,18 @@ void gdn_ba_gemv_gr
+     Graph* graph
+ );
+ 
++void gdn_ba_gemv_3x_gr
++(
++    const at::Tensor& x,
++    const at::Tensor& w0_t,
++    const at::Tensor& w1_t,
++    const at::Tensor& w2_t,
++    at::Tensor& y0,
++    at::Tensor& y1,
++    at::Tensor& y2,
++    Graph* graph
++);
++
+ // Float-input fp16-weight GEMV for the KDA low-rank second stages (graph statics, no patching)
+ void gdn_lowrank_gemv_f_gr
+ (
+@@ -223,6 +235,17 @@ void gdn_lowrank_gemv_f_gr
+     Graph* graph
+ );
+ 
++void gdn_lowrank_gemv_f_2x_gr
++(
++    const at::Tensor& x0,
++    const at::Tensor& w0_t,
++    at::Tensor& y0,
++    const at::Tensor& x1,
++    const at::Tensor& w1_t,
++    at::Tensor& y1,
++    Graph* graph
++);
++
+ // KDA (GLM5.3) helper: cast/transpose qkv to bf16 mixed_qkv, beta = sigmoid(b), per-k-channel
+ // log decay from the low-rank forget path (safe-gate when lower_bound != 0, else softplus)
+ void kda_gate_op_gr
+diff --git a/exllamav3/exllamav3_ext/hc_fuse.cuh b/exllamav3/exllamav3_ext/hc_fuse.cuh
+index e5ef37f..7aeaf45 100644
+--- a/exllamav3/exllamav3_ext/hc_fuse.cuh
++++ b/exllamav3/exllamav3_ext/hc_fuse.cuh
+@@ -346,3 +346,161 @@ void hc_apply_partials_kernel
+         }
+     }
+ }
++
++// Multi-row hc_apply_partials for n_it == 1 (chunk_cols == 4 * NUM_THREADS_A, always true at
++// decode row counts for D = 4096). Reads the M x (H * D) fn matrix ONCE across ROWS rows
++// instead of ROWS separate times (4x less fn DRAM traffic at R = 4), with 4-way weight load MLP,
++// zero register spill, and bit-identical reduction order to hc_apply_partials_kernel.
++template <int H, int M_, int ROWS, typename FN_T, typename Y_T>
++__global__ __launch_bounds__(H * NUM_THREADS_A)
++void hc_apply_partials_mr_kernel
++(
++    float* __restrict__ streams,         // (R, H * D), updated in place
++    const Y_T* __restrict__ y,           // (R, D)
++    const float* __restrict__ post,      // (R, H)
++    const float* __restrict__ comb,      // (R, H, H)
++    const FN_T* __restrict__ fn,         // (M, H * D)
++    float* __restrict__ partials,        // (R, chunksA, M + 1)
++    const int row_len,
++    const int chunk_cols,
++    const int n_chunks_a
++)
++{
++    constexpr int M = M_;
++    static_assert(M % 4 == 0, "hc_apply_partials_mr_kernel requires M % 4 == 0");
++    const int r0 = blockIdx.y * ROWS;
++    const int g = threadIdx.x / NUM_THREADS_A;
++    const int t = threadIdx.x % NUM_THREADS_A;
++    const int lane = t % 32;
++    const int warp = t / 32;
++    const int D = row_len / H;
++    const int D4 = D / 4;
++    const int row_len4 = row_len / 4;
++    const int cps = n_chunks_a / H;
++    const int chunk = g * cps + blockIdx.x;
++    const int c0 = chunk * chunk_cols;
++    const int c1 = min(c0 + chunk_cols, row_len);
++    const int c = c0 / 4 + t;
++    const bool valid = c < c1 / 4;
++    const int cd = c - g * D4;
++
++    __shared__ float4 xs[H][NUM_THREADS_A];
++    __shared__ float red[H][NUM_THREADS_A / 32][ROWS][M + 1];
++
++    float4 sv[ROWS];
++    #pragma unroll
++    for (int rr = 0; rr < ROWS; ++rr)
++    {
++        const int r = r0 + rr;
++        const float post_rg = __ldg(post + (size_t) r * H + g);
++        float comb_rg[H];
++        #pragma unroll
++        for (int q = 0; q < H; ++q)
++            comb_rg[q] = __ldg(comb + ((size_t) r * H + q) * H + g);
++
++        float4* s4 = (float4*) (streams + (size_t) r * row_len);
++        if (valid) xs[g][t] = s4[c];
++        __syncthreads();
++
++        float sq = 0.0f;
++        if (valid)
++        {
++            float4 xv[H];
++            #pragma unroll
++            for (int h = 0; h < H; ++h) xv[h] = xs[h][t];
++            float4 yv;
++            if constexpr (std::is_same_v<Y_T, half>)
++            {
++                half2 y01 = ((const half2*) (y + (size_t) r * D))[cd * 2];
++                half2 y23 = ((const half2*) (y + (size_t) r * D))[cd * 2 + 1];
++                float2 lo = __half22float2(y01);
++                float2 hi = __half22float2(y23);
++                yv = make_float4(lo.x, lo.y, hi.x, hi.y);
++            }
++            else
++                yv = ((const float4*) (y + (size_t) r * D))[cd];
++            float4 o;
++            o.x = post_rg * yv.x;
++            o.y = post_rg * yv.y;
++            o.z = post_rg * yv.z;
++            o.w = post_rg * yv.w;
++            #pragma unroll
++            for (int q = 0; q < H; ++q)
++            {
++                o.x = fmaf(comb_rg[q], xv[q].x, o.x);
++                o.y = fmaf(comb_rg[q], xv[q].y, o.y);
++                o.z = fmaf(comb_rg[q], xv[q].z, o.z);
++                o.w = fmaf(comb_rg[q], xv[q].w, o.w);
++            }
++            s4[c] = o;
++            sv[rr] = o;
++            sq = fmaf(o.x, o.x, sq);
++            sq = fmaf(o.y, o.y, sq);
++            sq = fmaf(o.z, o.z, sq);
++            sq = fmaf(o.w, o.w, sq);
++        }
++        else
++        {
++            sv[rr] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++        float v_sq = hc_warp_sum_lane0(sq);
++        if (lane == 0) red[g][warp][rr][M] = v_sq;
++        if (rr + 1 < ROWS) __syncthreads();
++    }
++
++    for (int j0 = 0; j0 < M; j0 += 4)
++    {
++        float4 wv[4];
++        if (valid)
++        {
++            #pragma unroll
++            for (int u = 0; u < 4; ++u)
++            {
++                if constexpr (std::is_same_v<FN_T, half>)
++                {
++                    int2 pk = ((const int2*) fn)[(size_t) (j0 + u) * row_len4 + c];
++                    float2 lo = __half22float2(*(const half2*) &pk.x);
++                    float2 hi = __half22float2(*(const half2*) &pk.y);
++                    wv[u] = make_float4(lo.x, lo.y, hi.x, hi.y);
++                }
++                else
++                    wv[u] = ((const float4*) fn)[(size_t) (j0 + u) * row_len4 + c];
++            }
++        }
++        else
++        {
++            #pragma unroll
++            for (int u = 0; u < 4; ++u) wv[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++        #pragma unroll
++        for (int u = 0; u < 4; ++u)
++        {
++            const float4 w = wv[u];
++            #pragma unroll
++            for (int rr = 0; rr < ROWS; ++rr)
++            {
++                float d = valid ? (0.0f + fmaf(sv[rr].x, w.x, fmaf(sv[rr].y, w.y, fmaf(sv[rr].z, w.z, sv[rr].w * w.w)))) : 0.0f;
++                float v = hc_warp_sum_lane0(d);
++                if (lane == 0) red[g][warp][rr][j0 + u] = v;
++            }
++        }
++    }
++    __syncthreads();
++
++    if (warp == 0)
++    {
++        #pragma unroll
++        for (int rr = 0; rr < ROWS; ++rr)
++        {
++            float* out = partials + ((size_t) (r0 + rr) * n_chunks_a + chunk) * (M + 1);
++            for (int k = lane; k <= M; k += 32)
++            {
++                float v = 0.0f;
++                #pragma unroll
++                for (int w = 0; w < NUM_THREADS_A / 32; ++w)
++                    v += red[g][w][rr][k];
++                out[k] = v;
++            }
++        }
++    }
++}
+diff --git a/exllamav3/exllamav3_ext/hc_mix.cu b/exllamav3/exllamav3_ext/hc_mix.cu
+index 3a5152e..767fedd 100644
+--- a/exllamav3/exllamav3_ext/hc_mix.cu
++++ b/exllamav3/exllamav3_ext/hc_mix.cu
+@@ -118,6 +118,63 @@ void hc_mix_partials_kernel
+     }
+ }
+ 
++// One complete 4 x 4096 stream stack per row. Each thread still owns
++// the same 64 quads in the same order, but adjacent rows share fn loads.
++constexpr int HC_PP_ROWS = 4;
++__global__ __launch_bounds__(64)
++void hc_prefill_partials(
++    const float4* __restrict__ x, const float4* __restrict__ fn,
++    float* __restrict__ partials)
++{
++    const int t = threadIdx.x, r = blockIdx.x * HC_PP_ROWS;
++    float acc[HC_PP_ROWS][25] = {};
++    #pragma unroll 1
++    for (int c = t; c < 4096; c += 64)
++    {
++        float4 v[HC_PP_ROWS];
++        #pragma unroll
++        for (int i = 0; i < HC_PP_ROWS; ++i)
++        {
++            float4 a = x[(size_t) (r + i) * 4096 + c];
++            v[i] = a;
++            float s = fmaf(a.x, a.x, acc[i][24]);
++            s = fmaf(a.y, a.y, s);
++            s = fmaf(a.z, a.z, s);
++            acc[i][24] = fmaf(a.w, a.w, s);
++        }
++        #pragma unroll
++        for (int j = 0; j < 24; ++j)
++        {
++            float4 w = fn[j * 4096 + c];
++            #pragma unroll
++            for (int i = 0; i < HC_PP_ROWS; ++i)
++            {
++                float4 a = v[i];
++                acc[i][j] += fmaf(a.x, w.x, fmaf(a.y, w.y, fmaf(a.z, w.z, a.w * w.w)));
++            }
++        }
++    }
++    __shared__ float red[HC_PP_ROWS][2][25];
++    int lane = t % 32, warp = t / 32;
++    #pragma unroll
++    for (int i = 0; i < HC_PP_ROWS; ++i)
++    {
++        #pragma unroll
++        for (int j = 0; j <= 24; ++j)
++        {
++            float s = hc_warp_sum_lane0(acc[i][j]);
++            if (lane == 0) red[i][warp][j] = s;
++        }
++    }
++    __syncthreads();
++    if (t <= 24)
++    {
++        #pragma unroll
++        for (int i = 0; i < HC_PP_ROWS; ++i)
++            partials[(r + i) * 25 + t] = (0.f + red[i][0][t]) + red[i][1][t];
++    }
++}
++
+ // NORM (decode rows): one block per row covers all D columns and runs the following RMSNorm on the collapsed
+ // row (hc_fuse.cuh)
+ template <int H, int M_, bool HEAD, bool HALF_OUT, bool NORM = false>
+@@ -1098,12 +1155,25 @@ static void hc_mix_launch
+         }
+         if (fusable)
+         {
+-            dim3 grid_f(n_chunks_a / H, R);
++            static int env_hc_mr = []() {
++                const char* s = std::getenv("EXL3_HC_APPLY_MR");
++                return s ? std::atoi(s) : 1;
++            }();
++            // On GB10 (24 MiB L2), fn (786 KB) fits in L2 so R <= 4 needs grid=(16, R) to keep
++            // SMs saturated; for R >= 8 (batch/hybrid decode), multi-row cuts L2/DRAM traffic 4x
++            // while still launching >= 32 CTAs (27.5us -> 24.5us, bit-exact).
++            const int mr_rows = (env_hc_mr && chunk_cols == 4 * NUM_THREADS_A && R >= 8)
++                ? ((R % 4 == 0) ? 4 : ((R % 3 == 0) ? 3 : ((R % 2 == 0) ? 2 : 1)))
++                : 1;
++            dim3 grid_f(n_chunks_a / H, R / mr_rows);
+             #define ARGS_F(FN_T, Y_T) \
+                 (float*) streams.data_ptr(), (const Y_T*) pend->y, pend->post, pend->comb, \
+                 (const FN_T*) fn.data_ptr(), (float*) partials.data_ptr(), row_len, chunk_cols, n_chunks_a
+             #define LAUNCH_F(FN_T, Y_T) \
+-                hc_apply_partials_kernel<4, 24, FN_T, Y_T><<<grid_f, 4 * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T));
++                if (mr_rows == 4)      hc_apply_partials_mr_kernel<4, 24, 4, FN_T, Y_T><<<grid_f, 4 * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T)); \
++                else if (mr_rows == 3) hc_apply_partials_mr_kernel<4, 24, 3, FN_T, Y_T><<<grid_f, 4 * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T)); \
++                else if (mr_rows == 2) hc_apply_partials_mr_kernel<4, 24, 2, FN_T, Y_T><<<grid_f, 4 * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T)); \
++                else                   hc_apply_partials_kernel<4, 24, FN_T, Y_T><<<grid_f, 4 * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T));
+             if (fn_half) { if (pend->y_half) { LAUNCH_F(half, half) } else { LAUNCH_F(half, float) } }
+             else         { if (pend->y_half) { LAUNCH_F(float, half) } else { LAUNCH_F(float, float) } }
+             #undef LAUNCH_F
+@@ -1149,7 +1219,15 @@ static void hc_mix_launch
+     }
+     else if (!head)
+     {
+-        if (fn_half)
++        // Opt in only on the single-chunk FP32 prefill path. No new
++        // reduction boundary or conversion of fn. Keep tails on the reference.
++        const char* mr = R >= 1024 ? std::getenv("EXL3_HC_PREFILL_MR") : nullptr;
++        if (mr && atoi(mr) == 1 && !fn_half && D == 4096 && n_chunks_a == 1 &&
++            R % HC_PP_ROWS == 0 && !carry && half_out)
++            hc_prefill_partials<<<R / HC_PP_ROWS, 64, 0, stream>>>(
++                (const float4*) streams.data_ptr(), (const float4*) fn.data_ptr(),
++                (float*) partials.data_ptr());
++        else if (fn_half)
+             hc_mix_partials_kernel<4, 24, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
+         else
+             hc_mix_partials_kernel<4, 24, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+diff --git a/exllamav3/exllamav3_ext/libtorch/gated_delta_net.cpp b/exllamav3/exllamav3_ext/libtorch/gated_delta_net.cpp
+index 123facd..68eb375 100644
+--- a/exllamav3/exllamav3_ext/libtorch/gated_delta_net.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/gated_delta_net.cpp
+@@ -257,11 +257,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
+     {
+         // KDA: three fp16 GEMVs off x (patched inputs), low-rank second stages and the gate op
+         // run entirely on graph statics. z (the sigmoid norm gate) is the g_b output
+-        gdn_ba_gemv_gr(x, b_weight_t, {}, s.b_out, graph);
+-        gdn_ba_gemv_gr(x, f_a_weight_t, {}, s.fa_out, graph);
+-        gdn_ba_gemv_gr(x, g_a_weight_t, {}, s.ga_out, graph);
+-        gdn_lowrank_gemv_f_gr(s.fa_out, f_b_weight_t, s.fb_out, graph);
+-        gdn_lowrank_gemv_f_gr(s.ga_out, g_b_weight_t, s.z_flat, graph);
++        gdn_ba_gemv_3x_gr(x, b_weight_t, f_a_weight_t, g_a_weight_t, s.b_out, s.fa_out, s.ga_out, graph);
++        gdn_lowrank_gemv_f_2x_gr(s.fa_out, f_b_weight_t, s.fb_out, s.ga_out, g_b_weight_t, s.z_flat, graph);
+         kda_gate_op_gr
+         (
+             s.qkv, s.b_out, s.fb_out,
+@@ -385,9 +382,7 @@ void BC_GatedDeltaNetSplit::run_bszN
+         args = std::vector<PPTR>
+         {
+             PPTR(GP_gemm_A,         (void*) x.data_ptr()),          // qkv_proj input
+-            PPTR(GP_gdn_ba_x,       (void*) x.data_ptr()),          // b_proj input
+-            PPTR(GP_gdn_ba_x,       (void*) x.data_ptr()),          // f_a input
+-            PPTR(GP_gdn_ba_x,       (void*) x.data_ptr()),          // g_a input
++            PPTR(GP_gdn_ba_x,       (void*) x.data_ptr()),          // fused b/f_a/g_a input
+             PPTR(GP_conv1d_state,   (void*) conv_state.data_ptr()),
+             PPTR(GP_conv1d_slots,   (void*) slots.data_ptr()),
+             PPTR(GP_gdn_rule_state, (void*) recurrent_state.data_ptr()),
+diff --git a/exllamav3/exllamav3_ext/libtorch/mla_attention.cpp b/exllamav3/exllamav3_ext/libtorch/mla_attention.cpp
+index e5fa76c..f16749a 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mla_attention.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/mla_attention.cpp
+@@ -99,16 +99,28 @@ void BC_MLAttention::set_indexer
+     bool kpool_tail,
+     c10::optional<at::Tensor> gate_w,
+     c10::optional<at::Tensor> kpool_ape,
+-    c10::optional<at::Tensor> kpool_plane
++    c10::optional<at::Tensor> kpool_plane,
++    c10::optional<at::Tensor> wq_b_w
+ )
+ {
+     TORCH_CHECK(mode == 1 || mode == 2, "BC_MLAttention: indexer mode must be 1 (full) or 2 (shared)");
+-    TORCH_CHECK(mode != 1 || (wq_b && wk_w && k_norm_w && k_norm_b && weights_w && kidx),
++    TORCH_CHECK(mode != 1 || ((wq_b || wq_b_w) && wk_w && k_norm_w && k_norm_b && weights_w && kidx),
+                 "BC_MLAttention: full indexer requires all indexer tensors");
+     TORCH_CHECK(!kpool || mode != 1 || (gate_w && kpool_ape && kpool_plane),
+                 "BC_MLAttention: kpool full indexer requires gate weight, APE and pooled plane");
++    if (wq_b_w)
++    {
++        TORCH_CHECK_DTYPE(wq_b_w.value(), kHalf);
++        TORCH_CHECK(wq_b_w->is_contiguous() && wq_b_w->dim() == 2 &&
++                    wq_b_w->size(0) == q_lora_rank && wq_b_w->size(1) == n_heads * head_dim,
++                    "BC_MLAttention: wq_b_w must be contiguous fp16 (q_lora_rank, n_heads * head_dim)");
++        if (wk_w)
++            TORCH_CHECK(wq_b_w->device() == wk_w->device(),
++                        "BC_MLAttention: wq_b_w must be on the same device as wk_w");
++    }
+     idx_mode = mode;
+     idx_wq_b = std::move(wq_b);
++    idx_wq_b_w = std::move(wq_b_w);
+     idx_wk_w = std::move(wk_w);
+     idx_k_norm_w = std::move(k_norm_w);
+     idx_k_norm_b = std::move(k_norm_b);
+@@ -621,9 +633,16 @@ void BC_MLAttention::run_gr
+         }
+         if (idx_mode == 1)
+         {
+-            exl3_gemm_gr(s.q_a, idx_wq_b->trellis, s.qidx, idx_wq_b->suh,
+-                         xh.view({-1}).narrow(0, 0, (int64_t) R * q_lora_rank).view({R, q_lora_rank}),
+-                         idx_wq_b->svh, -1, idx_wq_b->mcg, idx_wq_b->mul1, 0, graph);
++            if (idx_wq_b)
++            {
++                exl3_gemm_gr(s.q_a, idx_wq_b->trellis, s.qidx, idx_wq_b->suh,
++                             xh.view({-1}).narrow(0, 0, (int64_t) R * q_lora_rank).view({R, q_lora_rank}),
++                             idx_wq_b->svh, -1, idx_wq_b->mcg, idx_wq_b->mul1, 0, graph);
++            }
++            else
++            {
++                hgemm_gr(s.q_a, idx_wq_b_w.value(), s.qidx, graph);
++            }
+             if (rope_active)
+             {
+                 c10::optional<at::Tensor> no_k = {};
+diff --git a/exllamav3/exllamav3_ext/libtorch/mla_attention.h b/exllamav3/exllamav3_ext/libtorch/mla_attention.h
+index 65d312b..6bc24f6 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mla_attention.h
++++ b/exllamav3/exllamav3_ext/libtorch/mla_attention.h
+@@ -97,6 +97,7 @@ struct BC_MLAttention
+     // DSA lightning indexer (set_indexer): 0 = none, 1 = full, 2 = shared
+     int idx_mode = 0;
+     std::shared_ptr<BC_LinearEXL3> idx_wq_b;   // full only, quantized (q_lora_rank -> H_i * D_i)
++    c10::optional<at::Tensor> idx_wq_b_w;      // (q_lora_rank, H_i * D_i) fp16, full only when unquantized
+     c10::optional<at::Tensor> idx_wk_w;        // (hidden, D_i) fp16, full only
+     c10::optional<at::Tensor> idx_k_norm_w;    // (D_i,) fp16
+     c10::optional<at::Tensor> idx_k_norm_b;    // (D_i,) fp16
+@@ -230,7 +231,8 @@ struct BC_MLAttention
+         bool kpool_tail = true,
+         c10::optional<at::Tensor> gate_w = {},
+         c10::optional<at::Tensor> kpool_ape = {},
+-        c10::optional<at::Tensor> kpool_plane = {}
++        c10::optional<at::Tensor> kpool_plane = {},
++        c10::optional<at::Tensor> wq_b_w = {}
+     );
+ 
+     void set_gathered
+diff --git a/exllamav3/exllamav3_ext/libtorch/mla_attention_bc.h b/exllamav3/exllamav3_ext/libtorch/mla_attention_bc.h
+index f080280..fe588d6 100644
+--- a/exllamav3/exllamav3_ext/libtorch/mla_attention_bc.h
++++ b/exllamav3/exllamav3_ext/libtorch/mla_attention_bc.h
+@@ -76,7 +76,8 @@ py::class_<BC_MLAttention, std::shared_ptr<BC_MLAttention>>(m, "BC_MLAttention")
+     py::arg("kpool_tail") = true,
+     py::arg("gate_w") = py::none(),
+     py::arg("kpool_ape") = py::none(),
+-    py::arg("kpool_plane") = py::none()
++    py::arg("kpool_plane") = py::none(),
++    py::arg("wq_b_w") = py::none()
+ )
+ .def("set_gathered", &BC_MLAttention::set_gathered,
+     py::arg("sinks"),
+diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
+index 3c2f344..17e2348 100644
+--- a/exllamav3/generator/generator.py
++++ b/exllamav3/generator/generator.py
+@@ -36,12 +36,61 @@ from ..util import profile_opt
+ # (launch-all-samplers, one pinned stage, one synchronize) path
+ _NO_BATCH_READBACK = False
+ 
++
++def _stride_draft(seq, tokenizer, width, pieces = None, lookup = None, digit_ids = None):
++    # Repeated token templates with one or more constant-stride integer fields.
++    seq = seq[0, -64:].tolist()
++    if pieces is None:
++        pieces = tokenizer.get_id_to_piece_list()
++    # Ignore ordinary text before testing periods. A variable column must
++    # occur in the final period, which is at most 16 tokens.
++    if digit_ids is not None:
++        if not any(t in digit_ids for t in seq[-16:]):
++            return None
++    elif not any(0 <= t < len(pieces) and pieces[t] and pieces[t].isdigit() for t in seq[-16:]):
++        return None
++    if lookup is None:
++        lookup = tokenizer.get_piece_to_id_dict()
++    for period in range(1, len(seq) // 4 + 1):
++        steps = {}
++        for j in range(-period, 0):
++            ids = [seq[j - k * period] for k in (3, 2, 1, 0)]
++            if min(ids) < 0 or max(ids) >= len(pieces):
++                break
++            if len(set(ids)) == 1:
++                continue
++            nums = [pieces[i] for i in ids]
++            if not all(s and len(s) <= 9 and s.isascii() and s.isdigit() for s in nums):
++                break
++            a, b, c, d = map(int, nums)
++            if not (b - a == c - b == d - c != 0):
++                break
++            steps[j] = (d, d - c)
++        else:
++            if not steps:
++                continue
++            out = []
++            for k in range(width):
++                j = k % period - period
++                t = seq[j]
++                if j in steps:
++                    last, delta = steps[j]
++                    t = lookup.get(str(last + delta * (1 + k // period)))
++                    if t is None or t >= tokenizer.raw_vocab_size:
++                        break
++                out.append(t)
++            if len(out) > 4:
++                return torch.tensor([out], dtype=torch.long)
++    return None
++
+ class Generator:
+ 
+     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
+     # defaults keep iterate() valid on stubbed instances)
+     sparse_head = None
++    adaptive_hybrid_tokens = 0
+     _sparse_flag = False
++    _stride_cache = None
+ 
+     def __init__(
+         self,
+@@ -77,6 +126,7 @@ class Generator:
+         hybrid_draft_tokens: int = 0,
+         draft_max_rows: int = 0,
+         sparse_draft_head: int = 0,
++        adaptive_hybrid_tokens: int = 0,
+         **kwargs
+     ):
+         """
+@@ -146,6 +196,10 @@ class Generator:
+             source) and gamble a long verification pass on advancing many tokens at prefill speed. A recurrent
+             model's cache needs max_history of at least this many tokens.
+ 
++        :param adaptive_hybrid_tokens:
++            Optional ceiling for longer proposals on one sequential MTP job. Requires a
++            four-token hybrid fallback and reserves verification history up to this ceiling.
++
+         :param draft_max_rows:
+             Ceiling on the number of decoding rows in a speculative round, counting the verified draft
+             positions, i.e. bsz * (1 + draft tokens) (0 disables the ceiling). Draft length is capped when
+@@ -303,7 +357,22 @@ class Generator:
+         self.ngram_match_min = ngram_match_min
+         # The widest verification pass any round can take: the regular drafter's window or a hybrid draft
+         self.hybrid_draft_tokens = max(0, hybrid_draft_tokens or 0)
+-        self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens)
++        self.adaptive_hybrid_tokens = adaptive_hybrid_tokens
++        if adaptive_hybrid_tokens and not (
++            5 <= adaptive_hybrid_tokens <= 15 and self.hybrid_draft_tokens == 4 and
++            1 <= self.num_draft_tokens <= 3 and draft_model is not None and
++            draft_model.caps.get("mtp_draft") and not draft_model.caps.get("block_draft")
++        ):
++            raise ValueError("Adaptive hybrid requires sequential MTP k=1..3, H=4 and a ceiling of 5..15")
++        self.max_draft_tokens = max(self.num_draft_tokens, self.hybrid_draft_tokens, adaptive_hybrid_tokens)
++        if adaptive_hybrid_tokens and tokenizer is not None:
++            _pieces = tokenizer.get_id_to_piece_list()
++            _lookup = tokenizer.get_piece_to_id_dict()
++            _digit_ids = frozenset(
++                i for i, s in enumerate(_pieces)
++                if s and len(s) <= 9 and s.isascii() and s.isdigit()
++            )
++            self._stride_cache = (_pieces, _lookup, _digit_ids)
+         self.dynamic_draft = dynamic_draft_tokens and self.num_draft_tokens > 0
+         self.draft_max_rows = max(0, draft_max_rows or 0)
+         self._draft_window_last = None
+@@ -842,6 +911,14 @@ class Generator:
+ 
+         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
+         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
++        proposal, probe, sam_checked = None, False, False
++        if draft_window and self.adaptive_hybrid_tokens:
++            adapt_width = self.row_limited(self.adaptive_hybrid_tokens)
++            proposal, probe = self._adaptive_proposal(adapt_width)
++            # For single-job runs _adaptive_proposal already queried BC_SAM (including the 4-token fallback),
++            # so iterate_hybrid_gen does not need to repeat the exact same suffix lookup.
++            sam_checked = (adapt_width > 4 and len(self.active_jobs) == 1)
++        probe_token = int(proposal[0, 0].item()) if (probe and proposal is not None) else None
+         round_start = None
+         if self.sparse_head is not None and draft_window > 0:
+             self._sparse_flag = self.sparse_head.round_flag()
+@@ -852,7 +929,7 @@ class Generator:
+             elif self.mtp_draft:
+                 # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
+                 set_moe_cpu_hot(self.model.config, text = True, draft = True)
+-                draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window)
++                draft_tokens = self.iterate_draftmodel_mtp_gen(results, draft_window, probe_token = probe_token)
+                 set_moe_cpu_hot(self.model.config, text = True, draft = False)
+             else:
+                 draft_tokens = self.iterate_draftmodel_gen(results, draft_window)
+@@ -866,7 +943,15 @@ class Generator:
+             draft_tokens = None
+ 
+         # Long suffix-match draft over the regular one, when a job is repeating its context
+-        if self.hybrid_draft_tokens:
++        mtp_calls = draft_tokens.shape[-1] if draft_tokens is not None else 0
++        # The pinned draft buffer has max_batch_size rows. Only row zero
++        # belongs to this job. Never compare the uninitialized capacity rows.
++        if (proposal is not None and mtp_calls and proposal.shape[-1] > mtp_calls and
++                torch.equal(proposal[:, :mtp_calls], draft_tokens[:1])):
++            draft_tokens = proposal.clone()
++            self._draft_conf_round = None
++            self.hybrid_rounds += 1
++        elif self.hybrid_draft_tokens and not sam_checked:
+             draft_tokens = self.iterate_hybrid_gen(
+                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
+             )
+@@ -878,7 +963,8 @@ class Generator:
+         if round_start is not None and draft_tokens is not None:
+             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
+             drafted = draft_tokens.shape[-1]
+-            self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
++            calls = mtp_calls if self.adaptive_hybrid_tokens else drafted
++            self.sparse_head.note_round(time.perf_counter() - round_start, drafted, calls if self.mtp_draft else 1)
+ 
+         # Visualization
+         if self.visualizer:
+@@ -1272,7 +1358,7 @@ class Generator:
+         return self.draft_ids_pinned[:, :window]
+ 
+ 
+-    def iterate_draftmodel_mtp_gen(self, results: list, window: int):
++    def iterate_draftmodel_mtp_gen(self, results: list, window: int, probe_token: int | None = None):
+ 
+         self._draft_conf_round = None
+ 
+@@ -1410,6 +1496,10 @@ class Generator:
+                     if window == 0:
+                         return None
+                 break
++            if probe_token is not None and idx == 0 and batch_size == 1 and not block:
++                if int(new_ids[0, 0].item()) == probe_token:
++                    window = 1
++                    break
+             if cal is not None and draft_conf is not None:
+                 c = draft_conf.float().cpu()
+                 conf_cols.append(c)
+@@ -1614,6 +1704,56 @@ class Generator:
+                          self.draft_max_rows, rows, limited)
+         return limited
+ 
++    def _adaptive_proposal(self, width):
++        """Return a single-row proposal and whether one MTP check suffices.
++
++        Handles all single-job suffix horizons (4, 7, 11, 15) in one BC_SAM query,
++        caches digit token IDs for O(1) fast rejection on prose, supports multimodal
++        (Vision) jobs by truncating before any out-of-vocab embedding placeholder ID,
++        and allows disabling constant-stride integer drafting via EXL3_STRIDE_DRAFT=0.
++        """
++        if width <= 4 or len(self.active_jobs) != 1:
++            return None, False
++        job = self.active_jobs[0]
++        if (not job.is_prefill_done() or job.mtp_last_hidden is None or
++                len(job.sequences) != 1):
++            return None, False
++        if os.environ.get("EXL3_STRIDE_DRAFT", "1") not in ("0", "false", "False", ""):
++            seq = job.sequences[0].sequence_ids.torch()
++            cache = getattr(self, "_stride_cache", None)
++            if cache is not None:
++                pattern = _stride_draft(seq, self.tokenizer, width, *cache)
++            else:
++                pattern = _stride_draft(seq, self.tokenizer, width)
++            if pattern is not None:
++                return pattern, True
++        continuation, matched = job.get_hybrid_draft(width)
++        if matched < 4 or continuation.shape[-1] < 4:
++            return None, False
++        # Multimodal jobs carry pseudo-token IDs >= raw_vocab_size inside sequence_ids;
++        # never propose a non-vocabulary placeholder token to the verifier.
++        vocab_lim = getattr(self.tokenizer, "raw_vocab_size", None)
++        if vocab_lim is not None and getattr(job, "embeddings", None):
++            ids_row = continuation[0].tolist()
++            valid_len = 0
++            for tid in ids_row:
++                if 0 <= tid < vocab_lim:
++                    valid_len += 1
++                else:
++                    break
++            if valid_len < 4:
++                return None, False
++            continuation = continuation[:, :valid_len]
++        if matched < 8:
++            if continuation.shape[-1] < 4:
++                return None, False
++            return continuation[:, :4], False
++        limit = 7 if matched < 12 else 11 if matched < 32 else 15
++        prop = continuation[:, :min(limit, continuation.shape[-1])]
++        if prop.shape[-1] < 4:
++            return None, False
++        return prop, (matched >= 12 and prop.shape[-1] > 4)
++
+     def iterate_hybrid_gen(self, draft_tokens: torch.Tensor | None, H: int):
+         """
+         Replace the round's draft with hybrid_draft_tokens tokens of suffix-match continuation when some job's
+diff --git a/exllamav3/modules/attention_fn/bc_mla.py b/exllamav3/modules/attention_fn/bc_mla.py
+index 9ca29ee..a387f3a 100644
+--- a/exllamav3/modules/attention_fn/bc_mla.py
++++ b/exllamav3/modules/attention_fn/bc_mla.py
+@@ -175,9 +175,11 @@ class BCMLA:
+                 self.idx_gate_w = m.idx_kpool_gate.data.T.contiguous()
+             else:
+                 self.cache_kpool = self.idx_gate_w = None
++            wq_b_is_exl3 = m.idx_wq_b.quant_type == "exl3"
+             self.bc.set_indexer(
+                 mode = 1,
+-                wq_b = m.idx_wq_b.inner.bc,
++                wq_b = m.idx_wq_b.inner.bc if wq_b_is_exl3 else None,
++                wq_b_w = None if wq_b_is_exl3 else m.idx_wq_b.inner.weight,
+                 wk_w = m.idx_wk.inner.weight,
+                 k_norm_w = m.idx_k_norm.weight.data.half().contiguous(),
+                 k_norm_b = m.idx_k_norm.bias.data.half().contiguous(),
+@@ -711,7 +713,14 @@ def build_bc_mla(module, layer):
+                 ))
+             )) and
+             (m.indexer_mode == "shared" or (
+-                m.q_lora_rank and _proj_ok(m.idx_wq_b, in_features = m.q_lora_rank) and
++                m.q_lora_rank and (
++                    _proj_ok(m.idx_wq_b, in_features = m.q_lora_rank) or (
++                        m.idx_wq_b is not None and m.idx_wq_b.in_features == m.q_lora_rank and
++                        getattr(m.idx_wq_b.inner, "weight", None) is not None and
++                        m.idx_wq_b.inner.weight.dtype == torch.half and
++                        getattr(m.idx_wq_b.inner, "bias", None) is None
++                    )
++                ) and
+                 getattr(m.idx_wk.inner, "weight", None) is not None and
+                 m.idx_wk.inner.weight.dtype == torch.half and
+                 getattr(m.idx_weights.inner, "weight", None) is not None and
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index ba7c220..6c10e8e 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -500,10 +500,26 @@ class GatedResidual(Module):
+         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
+         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
+         # loader's slab blocks or the dead copies stay resident
+-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
+-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+-        inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
+-                                no_defer = True, arena = False) if self.use_combine else None
++        def _load_proj(prefix):
++            if stc.has_tensor(f"{prefix}.weight"):
++                return stc.get_tensor(f"{prefix}.weight", device, no_defer = True, arena = False)
++            # Fallback for EXL3-quantized hyperconnection projections (e.g., Mia-AiLab quants)
++            from .quant.exl3 import LinearEXL3
++            trellis = stc.get_tensor(f"{prefix}.trellis", device, no_defer = True, arena = False)
++            suh = stc.get_tensor(f"{prefix}.suh", device, no_defer = True, arena = False, optional = True)
++            svh = stc.get_tensor(f"{prefix}.svh", device, no_defer = True, arena = False, optional = True)
++            su = stc.get_tensor(f"{prefix}.su", device, no_defer = True, arena = False, optional = True)
++            sv = stc.get_tensor(f"{prefix}.sv", device, no_defer = True, arena = False, optional = True)
++            mcg = stc.has_tensor(f"{prefix}.mcg")
++            mul1 = stc.has_tensor(f"{prefix}.mul1")
++            in_f = trellis.shape[0] * 16
++            out_f = trellis.shape[1] * 16
++            lin = LinearEXL3(self.config, in_f, out_f, su = su, sv = sv, suh = suh, svh = svh, trellis = trellis, mcg = mcg, mul1 = mul1)
++            return lin.get_weight_tensor().T.half().contiguous()
++
++        down = _load_proj(f"{self.key}.input_mix_weight_down")
++        up = _load_proj(f"{self.key}.input_mix_weight_up")
++        inject = _load_proj(f"{self.key}.block_inject_weight") if self.use_combine else None
+         self._prepare(down, up, inject, keep_source_weights)
+ 
+     def _prepare(self, down, up, inject, keep_source_weights: bool = False):

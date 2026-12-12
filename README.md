@@ -1,5 +1,37 @@
 # GLM-5.3 Flash on a single Spark
 
+Two flagship single-GB10 (NVIDIA DGX Spark / ASUS Ascent GX10, 128 GB unified RAM) recipes — pick by priority:
+
+| Flagship Lane | Decode (4-prompt mean) | Agentic Edit / Vision+Edit | Cold 32–33K Prefill | KV Cache & Weights | Context (`0 B` swap) | Stack |
+|---|---:|---:|---:|---|---:|---|
+| **[Native EXL3 Mixed-K2/K3](exl3-mixed-k2k3/README.md)** *(new)* | **`48.49`** greedy / **`43.11`** sampled (`38.00 / 34.98` w/o stride) | **`80.3–85.4`** / **`81.4 tok/s`** | `870.8` (`898.3` @ 8K chunk) | **Lossless FP16 MLA KV** + 91.02 GiB `2/3/6-bit` EXL3 + lossless FP16 vision | **`384K`** | 100% open-source patched ExLlamaV3 `1.7.0` + [`serve_exl3.py`](exl3-mixed-k2k3/scripts/serve_exl3.py) |
+| **[GR8 `opt4`](#gr8-opt4-recipe)** | `44.62` (`45.15` @ `MTP=1`) | `1.70 s` L1 TTFT / 8-session waterfill | **`1,203 tok/s`** | INT4 KV + KindlingAI EXLR8 `bit201` + INT4 DFlash2 + vision | `262K` | Docker + patched GR8 `v1.7.1` + 8G SSD cache |
+
+## Native EXL3 Mixed-K2/K3 (`exl3-mixed-k2k3/`, Patched ExLlamaV3 `1.7.0` GB10 v3.1)
+
+**48.49 tok/s** greedy / **43.11 tok/s** official sampled (`T=1.0, p=0.95`) 4-workload decode (**38.00 / 34.98 tok/s** with `EXL3_STRIDE_DRAFT=0`), **80.27–85.38 tok/s** agentic code edits, **81.37 tok/s** Vision + Agentic Edit, **870.8–898.3 tok/s** cold 32K prefill, **lossless FP16 MLA KV cache**, **lossless FP16 vision**, **3-bit MTP**, and **384K context (`0 B` swap)** using [`tekosML/GLM-5.3-Flash-EXL3-91GB`](https://huggingface.co/tekosML/GLM-5.3-Flash-EXL3-91GB) (`38.69 dB` SQNR / `99.81%` cosine similarity) and bit-exact GB10 CUDA/C++/Python patches ([`exl3-mixed-k2k3/README.md`](exl3-mixed-k2k3/README.md) · [`INVARIANTS.md`](exl3-mixed-k2k3/INVARIANTS.md) · [`results/exl3-mixed-k2k3-spark.json`](exl3-mixed-k2k3/results/exl3-mixed-k2k3-spark.json)).
+
+### Run it (Native EXL3 Mixed-K2/K3)
+
+```bash
+git clone https://github.com/sxuff/glm53-flash-single-spark.git
+cd glm53-flash-single-spark/exl3-mixed-k2k3
+bash run.sh
+```
+
+`bash run.sh --check` runs a read-only preflight (verifies patch SHA-256 `6ae1f0ab...`, SM121, RAM, and prints the exact command). `bash run.sh` builds patched ExLlamaV3 `1.7.0` (`1a57275` + [`exllamav3_gb10_glm53.patch`](exl3-mixed-k2k3/patches/exllamav3_gb10_glm53.patch)) for `sm_121`, downloads `tekosML/GLM-5.3-Flash-EXL3-91GB` if missing, and serves an OpenAI-compatible API on port 8000 (`MAX_NUM_TOKENS=393216`, `MAX_CHUNK_SIZE=6144`, `ADAPTIVE_HYBRID_TOKENS=15`, verbatim `<tool_call>` XML replay for 95–99% multi-turn prefix cache hits, `256 MiB` bounded image cache, live `/health` telemetry).
+
+### Highlights (`exl3-mixed-k2k3` v3.1)
+
+- **Decode (`k=3` 3-bit MTP + L2-resident `SparseHead(2048)` + unified adaptive `BC_SAM` up to 15 tokens):** **48.49 tok/s** greedy / **43.11 tok/s** official sampled (`T=1.0, p=0.95`) with `EXL3_STRIDE_DRAFT=1` (`code=33.61, math=38.29, prose=32.39, structured=89.67`), or **38.00 / 34.98 tok/s** with `EXL3_STRIDE_DRAFT=0` (pure MTP + `BC_SAM`). **96.6%** of GB10's physical DRAM bandwidth roofline (`76.26` vs `73.7 ms/step`).
+- **Agentic & Multimodal Edits:** **80.27 tok/s** Turn 1 (cold, 408t), **85.38 tok/s** Turn 2 (`768/877` cached), and **81.37 tok/s** Vision + Agentic Edit (image attached, byte-identical output verified).
+- **Cold Prefill (`cached=0`, `EXL3_HC_PREFILL_MR=1` + `EXL3_RECURRENT_DEVICE_POOL=1`):** **800.2 tok/s** (8K) / **870.8 tok/s** (32K) at `MAX_CHUNK_SIZE=6144` (384K production default, `~655 MiB` extra headroom), or **833.4 / 898.3 tok/s** at `MAX_CHUNK_SIZE=8192`. **5/5** needle recall (1K–32K) and `669.6 ms` 16K Turn-2 cached TTFT (`99.91%` hit).
+- **384K Live Safety (`0 B` swap):** `98.73 GiB` CUDA alloc / `99.24 GiB` reserved, `~9.0 GiB` `MemAvailable`, `MemoryHigh=108G`, `MemoryMax=112G`, `MemorySwapMax=0`. Verified by `python3 exl3-mixed-k2k3/tests/verify_invariants.py --gpu` (all 24 invariants + CUDA kernels bit-exact).
+
+---
+
+## GR8 `opt4` recipe
+
 **44.6 tok/s** single-stream decode (**45.2 tok/s** at `MTP=1`), **1,203 tok/s** cold 33K prefill, native **vision**, **tool calling**, and **262K context** for GLM-5.3 Flash on one NVIDIA GB10, served by GR8 (`opt4`) with KindlingAI's EXLR8 `bit201` checkpoint, INT4 KV cache, native INT4 DFlash2 drafting with 2-bit shortlist heads, and shared-prefix waterfill scheduling.
 
 Measured on an ASUS Ascent GX10 (NVIDIA GB10, the same chip as DGX Spark, 128 GB unified memory). [Full GR8 `opt4` recipe](gr8/README.md) · [Nov 30 `opt4` receipts](gr8/results/2026-11-30-gx10-opt4/README.md) · [Earlier Nov 18 turn-tail comparison](gr8/results/2026-11-18-gx10/README.md)
