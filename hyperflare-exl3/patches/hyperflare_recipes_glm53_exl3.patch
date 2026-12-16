@@ -1,0 +1,1536 @@
+diff --git a/hyperflare_recipes/components/moe.py b/hyperflare_recipes/components/moe.py
+index e204c6f..8703626 100644
+--- a/hyperflare_recipes/components/moe.py
++++ b/hyperflare_recipes/components/moe.py
+@@ -119,18 +119,29 @@ def record_routed_expert_tensors(experts) -> None:
+             tensor = getattr(representation.value, field, None)
+             if tensor is not None and not tensor.is_meta:
+                 record_numeric_tensor(tensor)
+-        if getattr(representation.value, "trellis", None) is not None:
+-            from b12x.quantization import (
+-                lut_e4m3_direct_table_resident,
+-                lut_e4m3_value_table_resident,
+-            )
+-
+-            for lut in (
+-                lut_e4m3_direct_table_resident(impl.device),
+-                lut_e4m3_value_table_resident(impl.device),
++        trellis_state = getattr(representation.value, "trellis", None)
++        if trellis_state is not None:
++            for field in (
++                "gate_suh", "up_suh", "intermediate_rotations",
++                "intermediate_sign_table", "intermediate_sign_patterns",
++                "down_svh", "fc1_trellis_pair_modes", "fc2_trellis_pair_modes",
+             ):
+-                if lut is not None and not lut.is_meta:
+-                    record_numeric_tensor(lut)
++                tensor = getattr(trellis_state, field, None)
++                if tensor is not None and not tensor.is_meta:
++                    record_numeric_tensor(tensor)
++            dev = getattr(impl, "device", getattr(experts, "device", None))
++            if dev is not None and getattr(trellis_state, "codebook", "lut_e4m3") == "lut_e4m3":
++                from b12x.quantization import (
++                    lut_e4m3_direct_table_resident,
++                    lut_e4m3_value_table_resident,
++                )
++
++                for lut in (
++                    lut_e4m3_direct_table_resident(dev),
++                    lut_e4m3_value_table_resident(dev),
++                ):
++                    if lut is not None and not lut.is_meta:
++                        record_numeric_tensor(lut)
+     decoder = getattr(impl, "nvfp4_csf", None)
+     if decoder is not None:
+         for plane in (decoder.first, decoder.second):
+diff --git a/hyperflare_recipes/recipes/glm53/bootstrap.py b/hyperflare_recipes/recipes/glm53/bootstrap.py
+index 699ee8e..cbff054 100644
+--- a/hyperflare_recipes/recipes/glm53/bootstrap.py
++++ b/hyperflare_recipes/recipes/glm53/bootstrap.py
+@@ -569,6 +569,12 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
+             "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
+         forward_namespace = dict(tiered.identity_fields())
++        from .exl3 import glm53_exl3_dense_format, is_exl3_quantization
++        if is_exl3_quantization(tuning_payload["config"].get("quantization_config")):
++            dense_fmt = glm53_exl3_dense_format()
++            if dense_fmt != "mxfp8":
++                tuning_payload["exl3_dense_format"] = dense_fmt
++                forward_namespace["exl3_dense_format"] = dense_fmt
+         if config.draft_head_quantization is not None:
+             forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+         if config.draft_projection_quantization is not None:
+diff --git a/hyperflare_recipes/recipes/glm53/exl3.py b/hyperflare_recipes/recipes/glm53/exl3.py
+new file mode 100644
+index 0000000..0bd4063
+--- /dev/null
++++ b/hyperflare_recipes/recipes/glm53/exl3.py
+@@ -0,0 +1,735 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++# SPDX-License-Identifier: Apache-2.0
++
++"""ExLlamaV3 MUL1 checkpoint validation, linear dequantization, and routed expert loading for GLM-5.3 Flash."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++import json
++import os
++from pathlib import Path
++from typing import Sequence
++
++import torch
++from ignition.progress import phase
++from ignition.preparation.persistent import persistent_empty
++from ignition.preparation.tensor_metadata import record_numeric_tensor
++
++from hyperflare_recipes.components.weights import (
++    _aligned_range,
++    prepare_experts_weights,
++    quantize_bf16_linear_as_mxfp8,
++)
++from hyperflare_recipes.parameters import mxfp8_packed_bytes
++from hyperflare_recipes.recipes.deepseek41.exl3 import (
++    EXL3_DENSE_BITS,
++    EXL3_EXPERT_BITS,
++    EXL3_HADAMARD_BLOCK_SIZE,
++    EXL3_MUL1_SENTINEL,
++    EXL3_SLOT_CHANNELS,
++    Exl3DequantCache,
++    dequantize_mul1_source_slice,
++    is_exl3_quantization,
++    validate_exl3_quantization,
++    validate_mul1_sentinel,
++)
++
++__all__ = [
++    "EXL3_DENSE_BITS",
++    "EXL3_EXPERT_BITS",
++    "EXL3_HADAMARD_BLOCK_SIZE",
++    "EXL3_MUL1_SENTINEL",
++    "EXL3_SLOT_CHANNELS",
++    "Exl3DequantCache",
++    "Glm53Exl3CheckpointBytes",
++    "dequantize_mul1_source_slice",
++    "estimate_glm53_exl3_checkpoint_bytes",
++    "glm53_exl3_dense_format",
++    "is_exl3_quantization",
++    "load_exl3_mxfp8_linear_group",
++    "load_exl3_nvfp4_linear_group",
++    "load_glm53_exl3_mul1_experts",
++    "nvfp4_packed_bytes",
++    "should_use_nvfp4_for_exl3_prefix",
++    "validate_exl3_quantization",
++    "validate_mul1_sentinel",
++]
++
++_EXPERT_COPY_BATCH = 64
++_TEXT_PREFIX = "model.language_model"
++_HIDDEN_SIZE = 4096
++_INTERMEDIATE_SIZE = 12288
++_MOE_INTERMEDIATE_SIZE = 2048
++_NUM_LAYERS = 45
++_FIRST_MOE_LAYER = 3
++_NUM_EXPERTS = 288
++_VOCAB_SIZE = 154880
++_EXL3_DENSE_ENV = "HYPERFLARE_GLM53_EXL3_DENSE"
++_EXL3_DENSE_FORMATS = ("mxfp8", "nvfp4", "nvfp4_all")
++_E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
++_NVFP4_SENSITIVE_SUFFIXES = (".q_a_proj", ".q_b_proj", ".kv_a_proj_with_mqa")
++_NVFP4_LARGE_SUFFIXES = (
++    ".qkv_proj",
++    ".q_proj",
++    ".k_proj",
++    ".v_proj",
++    ".o_proj",
++    ".gate_proj",
++    ".up_proj",
++    ".down_proj",
++)
++
++
++def glm53_exl3_dense_format() -> str:
++    """Return the active packing format for non-routed EXL3 K=6 projections.
++
++    Defaults to ``mxfp8`` (lossless wrt K=6). Setting ``HYPERFLARE_GLM53_EXL3_DENSE=nvfp4``
++    packs large bandwidth-bound backbone projections (KDA/MLA QKV/q_b/O, dense MLP,
++    shared experts) on the fly to uncalibrated W4A16 NVFP4 while preserving MXFP8 for
++    ``lm_head``, MLA latent bottlenecks (``q_a_proj``, ``kv_a_proj_with_mqa``), and MTP.
++    ``nvfp4_all`` additionally packs ``lm_head`` to NVFP4.
++    """
++    value = os.environ.get(_EXL3_DENSE_ENV, "mxfp8").strip().lower() or "mxfp8"
++    if value not in _EXL3_DENSE_FORMATS:
++        raise ValueError(
++            f"{_EXL3_DENSE_ENV}={value!r} is unsupported; expected one of {_EXL3_DENSE_FORMATS}"
++        )
++    return value
++
++
++def should_use_nvfp4_for_exl3_prefix(prefix: str, mode: str | None = None) -> bool:
++    """Return True when an EXL3 non-routed projection should be packed as NVFP4 W4A16."""
++    fmt = glm53_exl3_dense_format() if mode is None else mode
++    if fmt == "mxfp8":
++        return False
++    if fmt not in _EXL3_DENSE_FORMATS:
++        raise ValueError(f"unsupported EXL3 dense format {fmt!r}")
++    if ".layers.45." in prefix:
++        return False
++    if prefix == "lm_head":
++        return fmt == "nvfp4_all"
++    if prefix.endswith(_NVFP4_SENSITIVE_SUFFIXES):
++        return False
++    return prefix.endswith(_NVFP4_LARGE_SUFFIXES)
++
++
++def nvfp4_packed_bytes(rows: int, cols: int) -> int:
++    """Exact device bytes for a b12x NVFP4LinearWeight (values + swizzled E4M3 scales + gain)."""
++    padded_rows = (rows + 127) // 128 * 128
++    padded_scale_cols = ((cols // 16) + 3) // 4 * 4
++    return (rows * cols) // 2 + padded_rows * padded_scale_cols + 4
++
++
++@dataclass(frozen=True)
++class Glm53Exl3CheckpointBytes:
++    """Resident device byte breakdown for a uniform-per-layer EXL3 MUL1 GLM-5.3 Flash checkpoint."""
++
++    backbone_sharded_bytes: int
++    backbone_replicated_bytes: int
++    backbone_head_bytes: int
++    draft_sharded_bytes: int
++    draft_replicated_bytes: int
++    vision_replicated_bytes: int
++    backbone_layer_bits: tuple[int, ...]
++    draft_bits: int | None
++
++    @property
++    def device_bytes(self) -> int:
++        return (
++            self.backbone_sharded_bytes
++            + self.backbone_replicated_bytes
++            + self.backbone_head_bytes
++            + self.draft_sharded_bytes
++            + self.draft_replicated_bytes
++            + self.vision_replicated_bytes
++        )
++
++    @property
++    def draft_bytes(self) -> int:
++        return self.draft_sharded_bytes + self.draft_replicated_bytes
++
++    def rank_weights_bytes(
++        self,
++        world_size: int,
++        *,
++        include_mtp: bool = True,
++        include_vision: bool = True,
++    ) -> int:
++        if world_size < 1:
++            raise ValueError(f"world_size must be positive, got {world_size}")
++        local_vocab = -(-_VOCAB_SIZE // world_size)
++        local_vocab = (local_vocab + 63) // 64 * 64
++        head_pack = nvfp4_packed_bytes if glm53_exl3_dense_format() == "nvfp4_all" else mxfp8_packed_bytes
++        head_bytes = head_pack(local_vocab, _HIDDEN_SIZE)
++        backbone = (
++            -(-self.backbone_sharded_bytes // world_size)
++            + self.backbone_replicated_bytes
++            + head_bytes
++            + (self.vision_replicated_bytes if include_vision else 0)
++        )
++        if not include_mtp or self.draft_bits is None:
++            return backbone
++        draft = (
++            -(-self.draft_sharded_bytes // world_size)
++            + self.draft_replicated_bytes
++        )
++        return backbone + draft
++
++
++@torch.no_grad()
++def load_exl3_mxfp8_linear_group(
++    loader,
++    prefixes: Sequence[str],
++    *,
++    row_ranges: Sequence[tuple[int, int] | None] | None = None,
++    column_range: tuple[int, int] | None = None,
++    temporary: bool = False,
++    retain_scale_rows: bool = True,
++):
++    """Dequantize one or more EXL3 MUL1 linear projections and pack into b12x MXFP8 storage."""
++    prefixes = tuple(prefixes)
++    if not prefixes:
++        raise ValueError("EXL3 linear group must be nonempty")
++    ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
++    if len(ranges) != len(prefixes):
++        raise ValueError("row_ranges length must match prefixes length")
++
++    parts = [
++        dequantize_mul1_source_slice(
++            loader,
++            prefix,
++            rows=rows,
++            columns=column_range,
++            out_dtype=torch.bfloat16,
++            temporary=True,
++        )
++        for prefix, rows in zip(prefixes, ranges, strict=True)
++    ]
++    bf16 = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
++    if len(parts) > 1:
++        del parts
++
++    if temporary:
++        from b12x.gemm.blockscaled import MXFP8LinearWeight
++        from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
++
++        rows_n, cols_k = bf16.shape
++        padded = (cols_k + 127) // 128 * 128
++        src = bf16 if cols_k == padded else torch.nn.functional.pad(bf16, (0, padded - cols_k))
++        packed = MXFP8LinearWeight(
++            quantize_mxfp8_rows_torch(src, retain_scale_rows=retain_scale_rows),
++            cols_k,
++            padded,
++            rows_n,
++        )
++        del src, bf16
++        return packed
++
++    packed = quantize_bf16_linear_as_mxfp8(bf16, retain_scale_rows=retain_scale_rows)
++    del bf16
++    record_numeric_tensor(packed.weight.values)
++    record_numeric_tensor(packed.weight.scale_mma)
++    if packed.weight.scale_rows is not None:
++        record_numeric_tensor(packed.weight.scale_rows)
++    return packed
++
++
++@torch.no_grad()
++def load_exl3_nvfp4_linear_group(
++    loader,
++    prefixes: Sequence[str],
++    *,
++    row_ranges: Sequence[tuple[int, int] | None] | None = None,
++    column_range: tuple[int, int] | None = None,
++    temporary: bool = False,
++    rows_per_chunk: int = 4096,
++):
++    """Dequantize one or more EXL3 MUL1 projections and pack on the fly into NVFP4 W4A16."""
++    from b12x.gemm.blockscaled import pack_weight
++    from b12x.quantization import swizzle_block_scale
++
++    prefixes = tuple(prefixes)
++    if not prefixes:
++        raise ValueError("EXL3 linear group must be nonempty")
++    ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
++    if len(ranges) != len(prefixes):
++        raise ValueError("row_ranges length must match prefixes length")
++
++    parts = [
++        dequantize_mul1_source_slice(
++            loader,
++            prefix,
++            rows=rows,
++            columns=column_range,
++            out_dtype=torch.bfloat16,
++            temporary=True,
++        )
++        for prefix, rows in zip(prefixes, ranges, strict=True)
++    ]
++    bf16 = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
++    if len(parts) > 1:
++        del parts
++
++    rows_n, cols_k = bf16.shape
++    if cols_k % 128 != 0:
++        raise ValueError(f"NVFP4 linear group requires K divisible by 128, got {cols_k}")
++    device = bf16.device
++    alloc = torch.empty if temporary else persistent_empty
++    max_abs = bf16.abs().amax().float().clamp_min(1e-8)
++    global_scale = (6.0 * 448.0) / max_abs
++    values = alloc((rows_n, cols_k // 2), dtype=torch.uint8, device=device)
++    scales = torch.empty((rows_n, cols_k // 16), dtype=torch.float8_e4m3fn, device=device)
++    bounds = torch.tensor(_E2M1_BOUNDS, device=device)
++    chunk = max(1, min(rows_n, rows_per_chunk))
++    for start in range(0, rows_n, chunk):
++        end = min(start + chunk, rows_n)
++        block = bf16[start:end].float().view(-1, cols_k // 16, 16)
++        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
++        effective = scale.float() / global_scale
++        quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
++        codes = (
++            torch.bucketize(quantized.abs(), bounds, out_int32=True).to(torch.uint8)
++            | ((quantized < 0).to(torch.uint8) << 3)
++        )
++        codes = codes.view(-1, cols_k)
++        values[start:end] = codes[:, 0::2] | (codes[:, 1::2] << 4)
++        scales[start:end] = scale.view(-1, cols_k // 16)
++    del bf16
++    gain = alloc((1,), dtype=torch.float32, device=device)
++    gain.copy_((1.0 / global_scale).reshape(1).float())
++    packed = pack_weight(
++        values,
++        swizzle_block_scale(scales, allocate=alloc),
++        recipe="nvfp4",
++        global_scale=gain,
++        global_scale_kind="multiplier",
++        allocate=alloc,
++    )
++    del scales
++    if not temporary:
++        record_numeric_tensor(packed.values)
++        record_numeric_tensor(packed.scale_mma)
++        record_numeric_tensor(packed.global_scale)
++    return packed
++
++
++@torch.no_grad()
++def load_glm53_exl3_mul1_experts(
++    loader,
++    prefixes: Sequence[str],
++    *,
++    hidden_size: int = _HIDDEN_SIZE,
++    intermediate_size: int = _MOE_INTERMEDIATE_SIZE,
++    intermediate_range: tuple[int, int] | None = None,
++    swiglu_limit: float | None = 10.0,
++    layer: int | None = None,
++    draft: bool = False,
++):
++    """Load uniform-per-layer GLM-5.3 EXL3 MUL1 routed experts directly into b12x W4A16 Trellis MoE."""
++    from b12x.moe import fused_moe as moe
++
++    loader._require_open()
++    prefixes = tuple(prefixes)
++    num_experts = len(prefixes)
++    if num_experts <= 0:
++        raise ValueError("EXL3 routed expert layer requires at least one expert")
++    if hidden_size <= 0 or hidden_size % EXL3_HADAMARD_BLOCK_SIZE != 0:
++        raise ValueError(f"EXL3 MUL1 experts require hidden_size divisible by 128, got {hidden_size}")
++    if intermediate_size <= 0 or intermediate_size % EXL3_HADAMARD_BLOCK_SIZE != 0:
++        raise ValueError(
++            f"EXL3 MUL1 experts require intermediate_size divisible by 128, got {intermediate_size}"
++        )
++
++    first, last = _aligned_range(intermediate_range, intermediate_size, EXL3_SLOT_CHANNELS)
++    local_inter = last - first
++    if (
++        first % EXL3_HADAMARD_BLOCK_SIZE != 0
++        or local_inter % EXL3_HADAMARD_BLOCK_SIZE != 0
++    ):
++        raise ValueError(
++            f"EXL3 MUL1 intermediate_range {(first, last)} must align to "
++            f"{EXL3_HADAMARD_BLOCK_SIZE}-channel Hadamard blocks"
++        )
++    if local_inter <= 0:
++        raise ValueError(f"EXL3 MUL1 intermediate_range {(first, last)} must be non-empty")
++
++    hidden_tiles = hidden_size // 16
++    global_inter_tiles = intermediate_size // 16
++    first_tile, last_tile = first // 16, last // 16
++    slots = local_inter // EXL3_SLOT_CHANNELS
++    layer_label = f"{'mtp' if draft else 'layers'}.{layer if layer is not None else '?'}"
++
++    # Fail-closed validation across every expert and projection.
++    layer_bits: int | None = None
++    for exp_idx, prefix in enumerate(prefixes):
++        for proj in ("gate_proj", "up_proj", "down_proj"):
++            base = f"{prefix}.{proj}"
++            for suffix in ("trellis", "suh", "svh", "mul1"):
++                key = f"{base}.{suffix}"
++                if key not in loader._sources:
++                    raise ValueError(f"{layer_label}: missing EXL3 expert tensor {key}")
++            t_src = loader._sources[f"{base}.trellis"]
++            suh_src = loader._sources[f"{base}.suh"]
++            svh_src = loader._sources[f"{base}.svh"]
++            m_src = loader._sources[f"{base}.mul1"]
++            if t_src.dtype != torch.int16 or len(t_src.shape) != 3:
++                raise ValueError(
++                    f"{base}.trellis: expected 3D int16, got {t_src.dtype} {tuple(t_src.shape)}"
++                )
++            tile_i16 = int(t_src.shape[2])
++            if tile_i16 <= 0 or tile_i16 % 16 != 0:
++                raise ValueError(f"{base}.trellis: invalid tile width {tile_i16}")
++            bits = tile_i16 // 16
++            if bits not in EXL3_EXPERT_BITS:
++                raise ValueError(
++                    f"{base}.trellis: unsupported EXL3 expert bitrate K{bits}; expected 2..6"
++                )
++            if layer_bits is None:
++                layer_bits = bits
++            elif bits != layer_bits:
++                raise ValueError(
++                    f"{layer_label}: mixed-bitrate EXL3 routed expert layer is unsupported "
++                    f"(expected uniform K{layer_bits}, got K{bits} at expert {exp_idx} {proj})"
++                )
++            if proj in ("gate_proj", "up_proj"):
++                exp_t_shape = (hidden_tiles, global_inter_tiles, tile_i16)
++                exp_suh, exp_svh = (hidden_size,), (intermediate_size,)
++            else:
++                exp_t_shape = (global_inter_tiles, hidden_tiles, tile_i16)
++                exp_suh, exp_svh = (intermediate_size,), (hidden_size,)
++            if tuple(t_src.shape) != exp_t_shape:
++                raise ValueError(
++                    f"{base}.trellis: expected shape {exp_t_shape}, got {tuple(t_src.shape)}"
++                )
++            if suh_src.dtype != torch.float16 or tuple(suh_src.shape) != exp_suh:
++                raise ValueError(
++                    f"{base}.suh: expected fp16{exp_suh}, got {suh_src.dtype} {tuple(suh_src.shape)}"
++                )
++            if svh_src.dtype != torch.float16 or tuple(svh_src.shape) != exp_svh:
++                raise ValueError(
++                    f"{base}.svh: expected fp16{exp_svh}, got {svh_src.dtype} {tuple(svh_src.shape)}"
++                )
++            if m_src.dtype not in (torch.int32, torch.uint32, torch.int64):
++                raise ValueError(f"{base}.mul1: expected integer scalar, got {m_src.dtype}")
++
++    assert layer_bits is not None
++    tile_i16 = 16 * layer_bits
++
++    with phase(loader.progress, f"Load EXL3 MUL1 K{layer_bits} experts ({layer_label})"):
++        from safetensors import safe_open
++
++        snapshot = loader.manifest.snapshot
++        index_path = snapshot / "model.safetensors.index.json"
++        weight_map = getattr(loader, "_exl3_weight_map", None)
++        if weight_map is None and index_path.is_file():
++            weight_map = json.loads(index_path.read_text())["weight_map"]
++            loader._exl3_weight_map = weight_map
++        single_shard = None if weight_map is not None else str(loader.manifest.shard_paths[0])
++
++        codes_i16 = torch.empty(
++            (slots, num_experts, 3, 2, hidden_tiles, tile_i16),
++            dtype=torch.int16,
++            device="cpu",
++        )
++        in_scales_cpu = torch.empty((num_experts, 2, hidden_size), dtype=torch.float16, device="cpu")
++        inter_scales_cpu = torch.empty((num_experts, 3, local_inter), dtype=torch.float16, device="cpu")
++        out_scales_cpu = torch.empty((num_experts, hidden_size), dtype=torch.float16, device="cpu")
++
++        fhs = {}
++        def _get_cpu(key: str) -> torch.Tensor:
++            shard_path = str(snapshot / weight_map[key]) if weight_map is not None else single_shard
++            fh = fhs.get(shard_path)
++            if fh is None:
++                fh = safe_open(shard_path, framework="pt", device="cpu")
++                fhs[shard_path] = fh
++            return fh.get_tensor(key)
++
++        try:
++            for e, prefix in enumerate(prefixes):
++                for proj_idx, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
++                    raw_m = int(_get_cpu(f"{prefix}.{proj}.mul1").item()) & 0xFFFFFFFF
++                    if raw_m != EXL3_MUL1_SENTINEL:
++                        raise ValueError(
++                            f"{prefix}.{proj}.mul1: expected EXL3 MUL1 sentinel "
++                            f"{EXL3_MUL1_SENTINEL:#010x}, got {raw_m:#010x}"
++                        )
++                g_t = _get_cpu(f"{prefix}.gate_proj.trellis")[:, first_tile:last_tile, :]
++                u_t = _get_cpu(f"{prefix}.up_proj.trellis")[:, first_tile:last_tile, :]
++                d_t = _get_cpu(f"{prefix}.down_proj.trellis")[first_tile:last_tile, :, :]
++                codes_i16[:, e, 0].copy_(g_t.reshape(hidden_tiles, slots, 2, tile_i16).permute(1, 2, 0, 3))
++                codes_i16[:, e, 1].copy_(u_t.reshape(hidden_tiles, slots, 2, tile_i16).permute(1, 2, 0, 3))
++                codes_i16[:, e, 2].copy_(d_t.reshape(slots, 2, hidden_tiles, tile_i16))
++                in_scales_cpu[e, 0].copy_(_get_cpu(f"{prefix}.gate_proj.suh"))
++                in_scales_cpu[e, 1].copy_(_get_cpu(f"{prefix}.up_proj.suh"))
++                inter_scales_cpu[e, 0].copy_(_get_cpu(f"{prefix}.gate_proj.svh")[first:last])
++                inter_scales_cpu[e, 1].copy_(_get_cpu(f"{prefix}.up_proj.svh")[first:last])
++                inter_scales_cpu[e, 2].copy_(_get_cpu(f"{prefix}.down_proj.suh")[first:last])
++                out_scales_cpu[e].copy_(_get_cpu(f"{prefix}.down_proj.svh"))
++        finally:
++            fhs.clear()
++
++        input_scales = in_scales_cpu.to(device=loader.device, non_blocking=False)
++        intermediate_scales = inter_scales_cpu.to(device=loader.device, non_blocking=False)
++        output_scales = out_scales_cpu.to(device=loader.device, non_blocking=False)
++        del in_scales_cpu, inter_scales_cpu, out_scales_cpu
++
++        codes = codes_i16.view(torch.uint8).reshape(
++            slots, num_experts * 3 * hidden_tiles * 64 * layer_bits
++        )
++        rate = torch.tensor([(layer_bits << 4) | layer_bits], dtype=torch.uint8)
++
++        trellis_cfg = moe.TrellisConfig.from_dict(
++            {
++                "version": 2,
++                "codebook": "mul1",
++                "rate": {"granularity": "uniform"},
++                "scale": {
++                    "input_scales": {"vectors": "per_expert", "gains": "none"},
++                    "intermediate_scales": {"vectors": "per_expert", "gains": "none"},
++                    "output_scales": {"vectors": "per_expert", "gains": "none"},
++                },
++                "transform": {
++                    "projection": {
++                        "kind": "scaled_hadamard",
++                        "block_size": EXL3_HADAMARD_BLOCK_SIZE,
++                    },
++                    "expert": {"kind": "none"},
++                },
++            }
++        )
++        source = moe.TrellisSource(
++            config=trellis_cfg,
++            uniform_bits=layer_bits,
++            extent=moe.TrellisExtent(
++                global_intermediate_size=intermediate_size,
++                first_slot=first // EXL3_SLOT_CHANNELS,
++                slot_count=slots,
++            ),
++        )
++        plan = moe.plan_weights(
++            source=source,
++            activation=moe.ActivationSpec(
++                mode="a16",
++                nonlinearity="silu",
++                swiglu_limit=swiglu_limit,
++                io_dtype=torch.bfloat16,
++                rotation_dtype=torch.float16,
++            ),
++            geometry=moe.MoEGeometry(
++                num_experts=num_experts,
++                hidden_size=hidden_size,
++                intermediate_size=local_inter,
++            ),
++        )
++        weights = moe.TrellisWeights(
++            codes=codes,
++            rate=rate,
++            input_scales=moe.ScaleFactors(vectors=input_scales),
++            intermediate_scales=moe.ScaleFactors(vectors=intermediate_scales),
++            output_scales=moe.ScaleFactors(vectors=output_scales),
++        )
++        prepared = prepare_experts_weights(
++            plan=plan,
++            weights=weights,
++            device=loader.device,
++            allocate=persistent_empty,
++        )
++        del codes, codes_i16, weights, input_scales, intermediate_scales, output_scales
++
++    rep = getattr(prepared, "representation", None)
++    rep_val = None if rep is None else getattr(rep, "value", None)
++    trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
++    if trellis is None or getattr(trellis, "codebook", None) != "mul1":
++        raise ValueError(
++            f"{layer_label}: EXL3 MUL1 preparation did not retain MUL1 TrellisWeightState"
++        )
++    for field in ("gate_suh", "up_suh", "intermediate_rotations", "down_svh"):
++        tensor = getattr(trellis, field, None)
++        if isinstance(tensor, torch.Tensor):
++            record_numeric_tensor(tensor)
++    return prepared
++
++
++def _inspect_local_glm53_exl3_layer_bits(
++    metadata: Path, raw_config: dict
++) -> tuple[list[int], int | None]:
++    """Read exact per-layer EXL3 expert bitrates from safetensors headers, falling back to quantization_config."""
++    quant = raw_config.get("quantization_config") or {}
++    default_bits = int(quant.get("bits", 2))
++    layer_bits_cfg = quant.get("layer_bits") or {}
++    mtp_bits_cfg = quant.get("mtp_bits")
++
++    index_path = metadata / "model.safetensors.index.json"
++    if index_path.is_file():
++        try:
++            weight_map = json.loads(index_path.read_text()).get("weight_map") or {}
++            from safetensors import safe_open
++
++            shard_keys: dict[str, list[tuple[int, str]]] = {}
++            all_present = True
++            for layer in range(_FIRST_MOE_LAYER, _NUM_LAYERS):
++                key = f"{_TEXT_PREFIX}.layers.{layer}.mlp.experts.0.gate_proj.trellis"
++                shard = weight_map.get(key)
++                if not isinstance(shard, str) or not (metadata / shard).is_file():
++                    all_present = False
++                    break
++                shard_keys.setdefault(str(metadata / shard), []).append((layer, key))
++            mtp_key = f"{_TEXT_PREFIX}.layers.45.mlp.experts.0.gate_proj.trellis"
++            mtp_shard = weight_map.get(mtp_key)
++            has_mtp = isinstance(mtp_shard, str) and (metadata / mtp_shard).is_file()
++            if has_mtp:
++                shard_keys.setdefault(str(metadata / mtp_shard), []).append((45, mtp_key))
++
++            if all_present:
++                backbone = [0] * (_NUM_LAYERS - _FIRST_MOE_LAYER)
++                draft_bits: int | None = None
++                for shard_path, entries in shard_keys.items():
++                    with safe_open(shard_path, framework="pt", device="cpu") as fh:
++                        for layer, key in entries:
++                            shape = fh.get_slice(key).get_shape()
++                            if len(shape) != 3 or shape[2] % 16 != 0:
++                                raise ValueError(f"invalid trellis shape {shape}")
++                            bits = int(shape[2]) // 16
++                            if layer == 45:
++                                draft_bits = bits
++                            else:
++                                backbone[layer - _FIRST_MOE_LAYER] = bits
++                return backbone, draft_bits
++        except Exception:
++            pass
++
++    backbone = [
++        int(layer_bits_cfg.get(str(layer), default_bits))
++        for layer in range(_FIRST_MOE_LAYER, _NUM_LAYERS)
++    ]
++    draft_bits = (
++        int(layer_bits_cfg["45"])
++        if "45" in layer_bits_cfg
++        else (int(mtp_bits_cfg) if mtp_bits_cfg is not None else default_bits)
++    )
++    return backbone, draft_bits
++
++
++def estimate_glm53_exl3_checkpoint_bytes(
++    metadata: Path, raw_config: dict
++) -> Glm53Exl3CheckpointBytes:
++    """Compute exact resident device bytes for an EXL3 MUL1 GLM-5.3 Flash checkpoint."""
++    quant = raw_config.get("quantization_config")
++    validate_exl3_quantization(quant)
++    backbone_bits, draft_bits = _inspect_local_glm53_exl3_layer_bits(metadata, raw_config)
++
++    dense_fmt = glm53_exl3_dense_format()
++    large_pack = nvfp4_packed_bytes if dense_fmt in ("nvfp4", "nvfp4_all") else mxfp8_packed_bytes
++    head_pack = nvfp4_packed_bytes if dense_fmt == "nvfp4_all" else mxfp8_packed_bytes
++
++    # Dense L0..L2 MLP (3 layers, sharded across intermediate=12288)
++    dense_mlp_sharded = 3 * (
++        large_pack(2 * _INTERMEDIATE_SIZE, _HIDDEN_SIZE)
++        + large_pack(_HIDDEN_SIZE, _INTERMEDIATE_SIZE)
++    )
++    # KDA attention (34 layers: layer % 4 != 3):
++    # sharded: qkv_proj (24576x4096), o_proj (4096x8192),
++    #          f_b_proj/g_b_proj (2 x 8192x128 BF16), b_proj (64x4096 BF16), conv1d (24576x4 BF16)
++    kda_sharded_per_layer = (
++        large_pack(24576, _HIDDEN_SIZE)
++        + large_pack(_HIDDEN_SIZE, 8192)
++        + 2 * (8192 * 128 * 2)
++        + (64 * _HIDDEN_SIZE * 2)
++        + (24576 * 4 * 2)
++    )
++    kda_replicated_per_layer = 2 * (128 * _HIDDEN_SIZE * 2) + 8192 * 4 + 64 * 4 + 128 * 2
++
++    # MLA attention (11 backbone layers; MTP layer 45 always uses MXFP8 before optional draft quant):
++    # sharded: q_b_proj (16384x1536), kv_b_proj (32768x512 BF16), o_proj (4096x16384)
++    mla_sharded_per_layer = (
++        mxfp8_packed_bytes(16384, 1536)
++        + (32768 * 512 * 2)
++        + large_pack(_HIDDEN_SIZE, 16384)
++    )
++    draft_mla_sharded = (
++        mxfp8_packed_bytes(16384, 1536)
++        + (32768 * 512 * 2)
++        + mxfp8_packed_bytes(_HIDDEN_SIZE, 16384)
++    )
++    # replicated: q_a_proj (1536x4096 MXFP8), kv_a (512x4096 MXFP8), indexer (wq_b 4096x1536, wk 128x4096,
++    #             weights_proj 32x4096, compress_gate 128x4096 BF16)
++    mla_replicated_per_layer = (
++        mxfp8_packed_bytes(1536 + 512, _HIDDEN_SIZE)
++        + (4096 * 1536 + 128 * _HIDDEN_SIZE + 32 * _HIDDEN_SIZE + 128 * _HIDDEN_SIZE) * 2
++        + (1536 + 512 + 256) * 2
++        + 4 * 128 * 4
++    )
++
++    # Shared experts (42 backbone MoE layers, sharded across 2048)
++    shared_sharded_per_layer = (
++        large_pack(2 * _MOE_INTERMEDIATE_SIZE, _HIDDEN_SIZE)
++        + large_pack(_HIDDEN_SIZE, _MOE_INTERMEDIATE_SIZE)
++    )
++    draft_shared_sharded = (
++        mxfp8_packed_bytes(2 * _MOE_INTERMEDIATE_SIZE, _HIDDEN_SIZE)
++        + mxfp8_packed_bytes(_HIDDEN_SIZE, _MOE_INTERMEDIATE_SIZE)
++    )
++
++    # Routed experts (42 backbone layers): trellis codes + inter scales (sharded), suh/svh (replicated)
++    routed_codes_bytes = sum(
++        3 * _NUM_EXPERTS * _HIDDEN_SIZE * _MOE_INTERMEDIATE_SIZE * b // 8
++        for b in backbone_bits
++    )
++    routed_inter_bytes = len(backbone_bits) * (_NUM_EXPERTS * 3 * _MOE_INTERMEDIATE_SIZE * 2)
++    routed_replicated_bytes = len(backbone_bits) * (
++        _NUM_EXPERTS * 3 * _HIDDEN_SIZE * 2 + _NUM_EXPERTS * 4 + 8
++    )
++
++    # Router + mHC + layernorms across 45 backbone layers (replicated)
++    router_replicated = len(backbone_bits) * (_NUM_EXPERTS * _HIDDEN_SIZE * 2 + _NUM_EXPERTS * 4)
++    mhc_replicated = _NUM_LAYERS * (2 * (24 * 4 * _HIDDEN_SIZE * 4 + 24 * 4 + 12) + 2 * _HIDDEN_SIZE * 2)
++    embed_replicated = _VOCAB_SIZE * _HIDDEN_SIZE * 2 + _HIDDEN_SIZE * 2
++
++    backbone_sharded = (
++        dense_mlp_sharded
++        + 34 * kda_sharded_per_layer
++        + 11 * mla_sharded_per_layer
++        + 42 * shared_sharded_per_layer
++        + routed_codes_bytes
++        + routed_inter_bytes
++    )
++    backbone_replicated = (
++        embed_replicated
++        + 34 * kda_replicated_per_layer
++        + 11 * mla_replicated_per_layer
++        + routed_replicated_bytes
++        + router_replicated
++        + mhc_replicated
++    )
++    backbone_head = head_pack(_VOCAB_SIZE, _HIDDEN_SIZE)
++
++    # Vision encoder (24 blocks + merger, BF16, ~0.92 GiB)
++    vision_replicated = 990_000_000 if raw_config.get("vision_config") is not None else 0
++
++    # MTP layer 45 (1 MLA + 1 MoE + eh_proj 4096x8192)
++    if draft_bits is not None:
++        draft_codes = 3 * _NUM_EXPERTS * _HIDDEN_SIZE * _MOE_INTERMEDIATE_SIZE * draft_bits // 8
++        draft_inter = _NUM_EXPERTS * 3 * _MOE_INTERMEDIATE_SIZE * 2
++        draft_sharded = draft_mla_sharded + draft_shared_sharded + draft_codes + draft_inter
++        draft_replicated = (
++            mla_replicated_per_layer
++            + (_NUM_EXPERTS * 3 * _HIDDEN_SIZE * 2 + _NUM_EXPERTS * 4 + 8)
++            + (_NUM_EXPERTS * _HIDDEN_SIZE * 2 + _NUM_EXPERTS * 4)
++            + mxfp8_packed_bytes(_HIDDEN_SIZE, 2 * _HIDDEN_SIZE)
++            + 5 * _HIDDEN_SIZE * 2
++        )
++    else:
++        draft_sharded = 0
++        draft_replicated = 0
++
++    return Glm53Exl3CheckpointBytes(
++        backbone_sharded_bytes=backbone_sharded,
++        backbone_replicated_bytes=backbone_replicated,
++        backbone_head_bytes=backbone_head,
++        draft_sharded_bytes=draft_sharded,
++        draft_replicated_bytes=draft_replicated,
++        vision_replicated_bytes=vision_replicated,
++        backbone_layer_bits=tuple(backbone_bits),
++        draft_bits=draft_bits,
++    )
+diff --git a/hyperflare_recipes/recipes/glm53/frontend.py b/hyperflare_recipes/recipes/glm53/frontend.py
+index eeb1fdb..f991cb5 100644
+--- a/hyperflare_recipes/recipes/glm53/frontend.py
++++ b/hyperflare_recipes/recipes/glm53/frontend.py
+@@ -21,6 +21,9 @@ def chat_template_asset(snapshot, *, cache_dir=None):
+     checkpoint's template, or annotation raises.
+     """
+     source = (Path(snapshot) / "chat_template.jinja").read_bytes()
+-    if hashlib.sha256(source).hexdigest() == CALIBRATED_TEMPLATE_SHA256:
++    digest = hashlib.sha256(source).hexdigest()
++    if digest == CALIBRATED_TEMPLATE_SHA256:
+         return downloaded_template_asset(ASSETS / "chat_template.zai.patch.json", cache_dir=cache_dir)
++    if digest == "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4":
++        return annotated_template_asset(source, ASSETS / "chat_template.zai.patch.json")
+     return annotated_template_asset(source, ASSETS / "chat_template.patch.json")
+diff --git a/hyperflare_recipes/recipes/glm53/recipe.py b/hyperflare_recipes/recipes/glm53/recipe.py
+index 892b048..2ab71d9 100644
+--- a/hyperflare_recipes/recipes/glm53/recipe.py
++++ b/hyperflare_recipes/recipes/glm53/recipe.py
+@@ -62,6 +62,18 @@ def _costs(state_row_bytes, graph_bytes, *, ranks, speculating):
+                      page_tokens=256 * ranks)
+ 
+ 
++@dataclass(frozen=True)
++class Glm53Exl3Checkpoint(Checkpoint):
++    """GLM-5.3 checkpoint carrying authoritative EXL3 MUL1 resident byte metadata."""
++
++    exl3_codebook: str | None = None
++    exl3_estimate: Any | None = None
++
++
++def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
++    return getattr(checkpoint, "exl3_codebook", None) is not None
++
++
+ @dataclass(frozen=True)
+ class Glm53Parameters(RecipeParameters):
+     """Preparation parameters for GLM-5.3 Flash."""
+@@ -163,6 +175,13 @@ class Glm53Parameters(RecipeParameters):
+ 
+     def validate(self, context: ParameterContext) -> None:
+         super().validate(context)
++        if _is_exl3_checkpoint(context.checkpoint):
++            if any(gpu.capability == (10, 3) for gpu in context.gpus):
++                raise UsageError("GLM-5.3 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs")
++            if self.tiered_moe_offload.enabled:
++                raise UsageError("--enable-offload is not supported for GLM-5.3 EXL3 checkpoints")
++            if self.tiered_moe_offload.extents_dir is not None:
++                raise UsageError("--offload-extents-dir is not supported for GLM-5.3 EXL3 checkpoints")
+         if self.draft_projection_quantization is not None:
+             if self.speculation is None or self.speculation.draft_tokens < 1:
+                 raise UsageError("draft projection quantization requires positive learned draft depth")
+@@ -200,6 +219,21 @@ class Glm53Parameters(RecipeParameters):
+                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+ 
+     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
++        exl3_estimate = getattr(context.checkpoint, "exl3_estimate", None)
++        if exl3_estimate is not None and context.world_size is not None:
++            include_mtp = self.speculation is not None and self.speculation.draft_tokens > 0
++            include_vision = not (self.vision is not None and self.vision.language_model_only)
++            weights_bytes = exl3_estimate.rank_weights_bytes(
++                context.world_size,
++                include_mtp=include_mtp,
++                include_vision=include_vision,
++            )
++            if (
++                self.draft_quantization.draft_head_quantization == "nvfp4"
++                and include_mtp
++            ):
++                weights_bytes += _nvfp4_draft_head_bytes(context.world_size)
++            return weights_bytes
+         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+         if context.world_size is not None and context.world_size > 1:
+             # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
+@@ -307,7 +341,16 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
+     )
+     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
+     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.
+-    if plan.speculation is not None and any(gpu.capability == (10, 3) for gpu in plan.gpus):
++    is_exl3 = _is_exl3_checkpoint(plan.checkpoint)
++    if not is_exl3:
++        cfg_file = Path(snapshot) / "config.json"
++        if cfg_file.is_file():
++            from .exl3 import is_exl3_quantization
++
++            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
++    if is_exl3 and any(gpu.capability == (10, 3) for gpu in plan.gpus):
++        raise UsageError("GLM-5.3 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs")
++    if not is_exl3 and plan.speculation is not None and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+         from ignition.preparation.quantization import quantized_layers
+         from .weights import require_draft_experts_supported
+ 
+@@ -321,6 +364,30 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
+                          ranks=ranks, checkpoint=plan.checkpoint)
+ 
+ 
++def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
++    from .exl3 import estimate_glm53_exl3_checkpoint_bytes, is_exl3_quantization
++
++    config_path = metadata / "config.json"
++    if not config_path.is_file():
++        return None
++    raw = json.loads(config_path.read_text())
++    if not is_exl3_quantization(raw.get("quantization_config")):
++        return None
++    estimate = estimate_glm53_exl3_checkpoint_bytes(metadata, raw)
++    return Glm53Exl3Checkpoint(
++        alias=replacement.alias,
++        repository=replacement.repository,
++        revision=replacement.revision,
++        architecture=replacement.architecture,
++        stored_bytes=replacement.stored_bytes,
++        device_bytes=estimate.device_bytes,
++        draft_bytes=estimate.draft_bytes,
++        expansion_bytes=0,
++        exl3_codebook=str(raw["quantization_config"]["codebook"]).strip().lower(),
++        exl3_estimate=estimate,
++    )
++
++
+ def usage(prepared):
+     report = prepared.memory_report
+     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
+@@ -331,6 +398,7 @@ RECIPE = Recipe(
+     served_model_name="GLM-5.3-Flash",
+     prepare=prepare,
+     usage=usage,
++    inspect_replacement=_inspect_exl3_replacement,
+     # Bounds span HLE, BabyVision, and coding presets: https://huggingface.co/zai-org/GLM-5.3-Flash#footnotes.
+     sampling_defaults=SamplingDefaults(
+         temperature=1., top_p=.95, top_k=-1,
+diff --git a/hyperflare_recipes/recipes/glm53/weights.py b/hyperflare_recipes/recipes/glm53/weights.py
+index d4c3817..348df5e 100644
+--- a/hyperflare_recipes/recipes/glm53/weights.py
++++ b/hyperflare_recipes/recipes/glm53/weights.py
+@@ -8,13 +8,24 @@ from __future__ import annotations
+ 
+ import json
+ from dataclasses import dataclass, replace
++from functools import cached_property
+ from typing import TYPE_CHECKING
+ 
+ from hyperflare_recipes.components.parallel import TensorParallelShard
+ from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
+-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, retained_storage_context
++from hyperflare_recipes.components.weights import (
++    DirectWeightLoader,
++    GroupedLinearWeights,
++    MLPWeights,
++    retained_storage_context,
++)
+ from ignition.preparation.checkpoint import IndexedCheckpoint
+-from ignition.preparation.persistent import persistent_cat, allocated_tensor_bytes
++from ignition.preparation.persistent import (
++    allocated_tensor_bytes,
++    persistent_cat,
++    persistent_empty,
++)
++from ignition.preparation.tensor_metadata import record_numeric_tensor
+ from ignition.preparation.rebuild_manifest import weight_container
+ 
+ if TYPE_CHECKING:
+@@ -99,7 +110,13 @@ class ModelWeights:
+         with GlmWeightLoader(manifest, device, shard=shard,
+                              progress=progress if shard.rank == 0 else None,
+                              expert_activation=expert_activation) as loader:
+-            if mtp:
++            is_exl3_ckpt = bool(vars(loader).get("is_exl3", False))
++            if is_exl3_ckpt:
++                from hyperflare_recipes.components.sm103 import is_sm103
++
++                if is_sm103(device):
++                    raise ValueError("GLM EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs")
++            elif mtp:
+                 from hyperflare_recipes.components.sm103 import is_sm103
+ 
+                 require_draft_experts_supported(loader.quantization, sm103=is_sm103(device))
+@@ -115,12 +132,17 @@ class ModelWeights:
+             scales = (None if expand_expert_scales
+                       or not loader.needs_expert_scale_scratch(len(tree.model.language_model.layers), mtp=mtp)
+                       else loader.allocate_expert_scale_scratch())
++            integrated_gpu = torch.cuda.get_device_properties(device).is_integrated
+             for index in range(len(tree.model.language_model.layers)):
+                 layers.append(LayerWeights(
+                     loader.load_attention(index),
+                     loader.load_mlp(index, scale_scratch=scales, tiered_packer=tiered_packer),
+                     loader.load_residual(index),
+                 ))
++                if is_exl3_ckpt and integrated_gpu and (index + 1) % 4 == 0:
++                    from ignition.preparation.host_memory import release_page_cache
++
++                    release_page_cache(manifest.shard_paths)
+             draft = (
+                 loader.load_mtp(scales, temporary_draft_proj=draft_projection_quantization is not None)
+                 if mtp else None
+@@ -146,9 +168,10 @@ class ModelWeights:
+         if not language_model_only:
+             from .vision import VisionWeights
+ 
+-            with DirectWeightLoader(manifest, device, prefixes=("model.visual.",),
+-                                    progress=progress if shard.rank == 0 else None,
+-                                    progress_label="Load vision weights") as loader:
++            vision_loader_cls = _PlainDirectWeightLoader if is_exl3_ckpt else DirectWeightLoader
++            with vision_loader_cls(manifest, device, prefixes=("model.visual.",),
++                                   progress=progress if shard.rank == 0 else None,
++                                   progress_label="Load vision weights") as loader:
+                 vision = VisionWeights.load(tree.model.visual, loader)
+         steering = None
+         if steering_sidecar is not None:
+@@ -174,6 +197,14 @@ class ModelWeights:
+         )
+ 
+ 
++class _PlainDirectWeightLoader(DirectWeightLoader):
++    """DirectWeightLoader for plain BF16/FP32 tensors inside an EXL3 checkpoint (e.g. vision tower)."""
++
++    @cached_property
++    def quantization(self):
++        return {}
++
++
+ class GlmWeightLoader(DirectWeightLoader):
+     """Head and intermediate sharding with replicated latent attention and mHC.
+ 
+@@ -183,8 +214,12 @@ class GlmWeightLoader(DirectWeightLoader):
+     preserving all 288 experts on every rank.
+     """
+ 
++    is_exl3: bool = False
++
+     def __init__(self, manifest: IndexedCheckpoint, device, *, shard: TensorParallelShard,
+                  prefixes=None, progress=None, expert_activation="a4"):
++        from .exl3 import Exl3DequantCache, is_exl3_quantization, validate_exl3_quantization
++
+         super().__init__(manifest, device, prefixes=prefixes,
+                          progress=progress)
+         self.shard = shard
+@@ -193,6 +228,11 @@ class GlmWeightLoader(DirectWeightLoader):
+         # A16 keeps calibrated activation scales so prefill can still bind A4 launches.
+         self.expert_activation = expert_activation
+         config = json.loads((manifest.snapshot / "config.json").read_text())
++        qcfg = config.get("quantization_config")
++        self.is_exl3 = is_exl3_quantization(qcfg)
++        self._exl3_cache = Exl3DequantCache()
++        if self.is_exl3:
++            validate_exl3_quantization(qcfg)
+         if (config.get("model_type") != "glm5_next"
+                 or config.get("architectures") != ["Glm5NextForConditionalGeneration"]):
+             raise ValueError("GLM weights require Glm5NextForConditionalGeneration")
+@@ -211,10 +251,124 @@ class GlmWeightLoader(DirectWeightLoader):
+             if text.get(key) != expected:
+                 raise ValueError(f"GLM {key} requires {expected}, got {text.get(key)}")
+ 
++    @cached_property
++    def quantization(self):
++        if self.is_exl3:
++            return {}
++        return super().quantization
++
++    def close(self) -> None:
++        self._exl3_cache.clear()
++        super().close()
++
++    def __exit__(self, *exc):
++        try:
++            return super().__exit__(*exc)
++        finally:
++            self._exl3_cache.clear()
++
+     def _selected_names(self):
+         return {name for name in super()._selected_names()
+                 if name.startswith((TEXT_PREFIX + ".", "lm_head."))}
+ 
++    def load_tensor(self, name: str, *, dtype=None, extent=None, temporary=False):
++        if self.is_exl3:
++            import torch
++
++            source = self._sources[name]
++            target_dtype = torch.bfloat16 if (dtype is None and source.dtype == torch.float16) else (
++                source.dtype if dtype is None else dtype
++            )
++            if target_dtype != source.dtype:
++                tmp = super().load_tensor(name, dtype=source.dtype, extent=extent, temporary=True)
++                alloc = torch.empty if temporary else persistent_empty
++                out = alloc(tmp.shape, dtype=target_dtype, device=self.device)
++                out.copy_(tmp.to(target_dtype))
++                del tmp
++                if not temporary:
++                    record_numeric_tensor(out)
++                return out
++        return super().load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
++
++    def linear_format(self, prefix):
++        if self.is_exl3:
++            import torch
++            from .exl3 import should_use_nvfp4_for_exl3_prefix
++
++            if f"{prefix}.trellis" in self._sources:
++                return "exl3_mul1_nvfp4" if should_use_nvfp4_for_exl3_prefix(prefix) else "exl3_mul1"
++            weight_key = f"{prefix}.weight"
++            if weight_key in self._sources:
++                w = self._sources[weight_key]
++                if w.ndim == 2 and w.dtype in (torch.float16, torch.bfloat16, torch.float32):
++                    return "bfloat16"
++        return super().linear_format(prefix)
++
++    def load_linear_group(
++        self, prefixes, *, row_ranges=None, column_range=None, scale_name="weight_scale",
++        row_alignment: int = 1, temporary=False,
++    ):
++        if self.is_exl3:
++            import torch
++            from .exl3 import load_exl3_mxfp8_linear_group, load_exl3_nvfp4_linear_group
++
++            self._require_open()
++            prefixes = tuple(prefixes)
++            formats = tuple(self.linear_format(p) for p in prefixes)
++            if not formats or len(set(formats)) != 1:
++                raise ValueError("fused projections must use the same quantization format")
++            fmt = formats[0]
++            ranges = (None,) * len(prefixes) if row_ranges is None else tuple(row_ranges)
++            if fmt == "exl3_mul1":
++                return load_exl3_mxfp8_linear_group(
++                    self,
++                    prefixes,
++                    row_ranges=ranges,
++                    column_range=column_range,
++                    temporary=temporary,
++                )
++            if fmt == "exl3_mul1_nvfp4":
++                return load_exl3_nvfp4_linear_group(
++                    self,
++                    prefixes,
++                    row_ranges=ranges,
++                    column_range=column_range,
++                    temporary=temporary,
++                )
++            if fmt == "bfloat16":
++                parts = []
++                for p, r_range in zip(prefixes, ranges, strict=True):
++                    if r_range is None and column_range is None:
++                        ext = None
++                    else:
++                        ext = (
++                            slice(*r_range) if r_range is not None else slice(None),
++                            slice(*column_range) if column_range is not None else slice(None),
++                        )
++                    parts.append(
++                        self.load_tensor(
++                            f"{p}.weight",
++                            dtype=torch.bfloat16,
++                            extent=ext,
++                            temporary=temporary or len(parts) > 0 or len(prefixes) > 1,
++                        )
++                    )
++                if len(parts) == 1:
++                    return parts[0]
++                cat_fn = torch.cat if temporary else persistent_cat
++                out = cat_fn(parts, dim=0)
++                if not temporary:
++                    record_numeric_tensor(out)
++                return out
++        return super().load_linear_group(
++            prefixes,
++            row_ranges=row_ranges,
++            column_range=column_range,
++            scale_name=scale_name,
++            row_alignment=row_alignment,
++            temporary=temporary,
++        )
++
+     def _layer(self, layer):
+         if type(layer) is not int or not 0 <= layer <= 45:
+             raise ValueError("GLM decoder layer must be in [0, 45]")
+@@ -240,7 +394,9 @@ class GlmWeightLoader(DirectWeightLoader):
+         result["o_proj"] = self._projection(f"{prefix}.o_proj", columns=head_channels, temporary=temporary_o_proj)
+         for name in ("q_a_layernorm.weight", "kv_a_layernorm.weight", "indexer.k_norm.weight",
+                      "indexer.k_norm.bias", "indexer.index_kpool_compress_ape", "indexer.index_kpool_compress_gate"):
+-            result[name] = self.load_tensor(f"{prefix}.{name}")
++            import torch as _torch
++            req_dtype = _torch.bfloat16 if (self.is_exl3 and name == "indexer.index_kpool_compress_ape") else None
++            result[name] = self.load_tensor(f"{prefix}.{name}", dtype=req_dtype)
+         return result
+ 
+     def _load_kda(self, prefix):
+@@ -248,18 +404,61 @@ class GlmWeightLoader(DirectWeightLoader):
+         heads = self.shard.partition(64)
+         result = {name: self._projection(f"{prefix}.{name}", rows=channels)
+                   for name in ("f_b_proj", "g_b_proj")}
+-        result["input_proj"] = self.load_mixed_linear_group(
+-            tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj")),
+-            row_ranges=(channels,) * 3 + (heads, None))
++        if self.is_exl3 and f"{prefix}.qkv_proj.trellis" in self._sources:
++            from .exl3 import (
++                load_exl3_mxfp8_linear_group,
++                load_exl3_nvfp4_linear_group,
++                should_use_nvfp4_for_exl3_prefix,
++            )
++
++            qkv_loader = (
++                load_exl3_nvfp4_linear_group
++                if should_use_nvfp4_for_exl3_prefix(f"{prefix}.qkv_proj")
++                else load_exl3_mxfp8_linear_group
++            )
++            c0, c1 = channels
++            width = c1 - c0
++            local_heads = heads[1] - heads[0]
++            if self.shard.world_size == 1:
++                qkv_part = qkv_loader(self, (f"{prefix}.qkv_proj",))
++            else:
++                qkv_part = qkv_loader(
++                    self,
++                    (f"{prefix}.qkv_proj",) * 3,
++                    row_ranges=((c0, c1), (8192 + c0, 8192 + c1), (16384 + c0, 16384 + c1)),
++                )
++            bf_part = self.load_linear_group(
++                (f"{prefix}.b_proj", f"{prefix}.f_a_proj"),
++                row_ranges=(heads, None),
++            )
++            result["input_proj"] = GroupedLinearWeights((qkv_part, bf_part), (3 * width, local_heads + 128))
++        else:
++            result["input_proj"] = self.load_mixed_linear_group(
++                tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj")),
++                row_ranges=(channels,) * 3 + (heads, None))
+         result["g_a_proj"] = self._projection(f"{prefix}.g_a_proj")
+         result["o_proj"] = self._projection(f"{prefix}.o_proj", columns=channels)
+         result["A_log"] = self.load_tensor(f"{prefix}.A_log", extent=slice(*heads))
+         result["dt_bias"] = self.load_tensor(f"{prefix}.dt_bias", extent=slice(*channels))
+         result["o_norm.weight"] = self.load_tensor(f"{prefix}.o_norm.weight")
+-        result["conv1d.weight"] = persistent_cat([
+-            self.load_tensor(f"{prefix}.{name}_conv1d.weight", extent=slice(*channels), temporary=True)
+-            for name in ("q", "k", "v")
+-        ]).squeeze(1)
++        if self.is_exl3 and f"{prefix}.conv1d.weight" in self._sources:
++            c0, c1 = channels
++            if self.shard.world_size == 1:
++                result["conv1d.weight"] = self.load_tensor(f"{prefix}.conv1d.weight").squeeze(1)
++            else:
++                result["conv1d.weight"] = persistent_cat([
++                    self.load_tensor(
++                        f"{prefix}.conv1d.weight",
++                        extent=slice(offset + c0, offset + c1),
++                        temporary=True,
++                    )
++                    for offset in (0, 8192, 16384)
++                ]).squeeze(1)
++        else:
++            result["conv1d.weight"] = persistent_cat([
++                self.load_tensor(f"{prefix}.{name}_conv1d.weight", extent=slice(*channels), temporary=True)
++                for name in ("q", "k", "v")
++            ]).squeeze(1)
+         return result
+ 
+     def _a4_prefill_enabled(self) -> bool:
+@@ -282,9 +481,12 @@ class GlmWeightLoader(DirectWeightLoader):
+                                  row_ranges=(extent, extent)),
+             self._projection(f"{shared_prefix}.down_proj", columns=extent),
+         )
+-        from ignition.preparation.quantization import expert_format
++        if self.is_exl3:
++            csf = False
++        else:
++            from ignition.preparation.quantization import expert_format
+ 
+-        csf = expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf"
++            csf = expert_format(self.quantization, prefix + ".experts")[0] == "nvfp4_csf"
+         router = self.load_tensor(f"{prefix}.gate.weight")
+         correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias")
+         experts = (
+@@ -311,9 +513,22 @@ class GlmWeightLoader(DirectWeightLoader):
+                 or any(type(i) is not int or not 0 <= i < 288 for i in ids)):
+             raise ValueError("GLM expert IDs must be distinct integers in [0, 288)")
+         prefixes = tuple(f"{prefix}.{i}" for i in ids)
++        extent = self.shard.partition(2048, alignment=128)
++        if self.is_exl3:
++            from .exl3 import load_glm53_exl3_mul1_experts
++
++            return load_glm53_exl3_mul1_experts(
++                self,
++                prefixes,
++                hidden_size=4096,
++                intermediate_size=2048,
++                intermediate_range=extent,
++                swiglu_limit=10.0,
++                layer=layer,
++                draft=(layer == 45),
++            )
+         from ignition.preparation.quantization import expert_format
+ 
+-        extent = self.shard.partition(2048, alignment=128)
+         fmt, mode = expert_format(self.quantization, prefix)
+         if fmt == "mxfp8":
+             return self.load_mxfp8_experts(prefixes, hidden_size=4096, intermediate_size=2048,
+@@ -331,6 +546,8 @@ class GlmWeightLoader(DirectWeightLoader):
+ 
+     def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
+         """Return True only when at least one routed MoE or MTP layer uses NVFP4 CSF experts."""
++        if self.is_exl3:
++            return False
+         from ignition.preparation.quantization import expert_format
+ 
+         layers = list(range(3, num_layers)) + ([45] if mtp else [])
+@@ -351,13 +568,19 @@ class GlmWeightLoader(DirectWeightLoader):
+ 
+     def load_mtp(self, scale_scratch, *, temporary_draft_proj=False):
+         prefix = self._layer(45)
++        tensors = {}
++        for name in ("enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm"):
++            if name == "eh_proj" and self.is_exl3 and f"{prefix}.eh_proj.trellis" in self._sources:
++                tensors[name] = self.load_linear(f"{prefix}.eh_proj", temporary=temporary_draft_proj)
++            else:
++                tensors[name] = self.load_tensor(
++                    f"{prefix}.{name}.weight",
++                    temporary=temporary_draft_proj and name == "eh_proj",
++                )
+         return MTPWeights(
+             self.load_attention(45, temporary_o_proj=temporary_draft_proj),
+             self.load_mlp(45, scale_scratch=scale_scratch),
+-            {
+-                name: self.load_tensor(f"{prefix}.{name}.weight", temporary=temporary_draft_proj and name == "eh_proj")
+-                for name in ("enorm", "hnorm", "eh_proj", "input_layernorm", "post_attention_layernorm", "shared_head.norm")
+-            },
++            tensors,
+         )
+ 
+     def load_residual(self, layer):
+diff --git a/tests/recipes/test_glm53_exl3.py b/tests/recipes/test_glm53_exl3.py
+new file mode 100644
+index 0000000..f06dc58
+--- /dev/null
++++ b/tests/recipes/test_glm53_exl3.py
+@@ -0,0 +1,201 @@
++from pathlib import Path
++import json
++import os
++import pytest
++import torch
++
++from ignition.declaration import Checkpoint
++from ignition.errors import UsageError
++from ignition.parameters import ParameterContext
++from ignition.preparation.checkpoint import inspect_indexed_checkpoint
++from hyperflare_recipes.components.parallel import TensorParallelShard
++from hyperflare_recipes.recipes.glm53.exl3 import (
++    estimate_glm53_exl3_checkpoint_bytes,
++    is_exl3_quantization,
++)
++from hyperflare_recipes.recipes.glm53.recipe import (
++    Glm53Parameters,
++    RECIPE,
++    _inspect_exl3_replacement,
++)
++from hyperflare_recipes.recipes.glm53.weights import (
++    GlmWeightLoader,
++    _PlainDirectWeightLoader,
++)
++
++REAL_CKPT = Path(os.environ["GLM53_EXL3_MODEL_DIR"]) if os.environ.get("GLM53_EXL3_MODEL_DIR") else Path("/nonexistent-glm53-exl3-ckpt")
++
++
++def test_estimate_real_glm53_exl3_checkpoint():
++    if not REAL_CKPT.is_dir():
++        pytest.skip("local GLM-5.3-Flash-EXL3-K2K3 checkpoint not present")
++    raw = json.loads((REAL_CKPT / "config.json").read_text())
++    assert is_exl3_quantization(raw["quantization_config"])
++    est = estimate_glm53_exl3_checkpoint_bytes(REAL_CKPT, raw)
++    assert len(est.backbone_layer_bits) == 42
++    assert est.backbone_layer_bits.count(3) == 10
++    assert est.backbone_layer_bits.count(2) == 32
++    assert est.draft_bits == 3
++    tp1_all = est.rank_weights_bytes(1, include_mtp=True, include_vision=True) / (1 << 30)
++    tp1_nomtp = est.rank_weights_bytes(1, include_mtp=False, include_vision=True) / (1 << 30)
++    tp1_text = est.rank_weights_bytes(1, include_mtp=True, include_vision=False) / (1 << 30)
++    print(f"TP1 all={tp1_all:.2f} GiB, no_mtp={tp1_nomtp:.2f} GiB, text_only={tp1_text:.2f} GiB")
++    assert 85.0 <= tp1_all <= 102.0
++    assert tp1_nomtp < tp1_all
++    assert tp1_text < tp1_all
++
++
++def test_inspect_replacement_and_validation():
++    if not REAL_CKPT.is_dir():
++        pytest.skip("local GLM-5.3-Flash-EXL3-K2K3 checkpoint not present")
++    dummy = Checkpoint(
++        alias="glm-5.3-flash-exl3",
++        repository=str(REAL_CKPT),
++        revision="local",
++        architecture="Glm5NextForConditionalGeneration",
++        stored_bytes=97_700_000_000,
++        device_bytes=177_421_592_008,
++        draft_bytes=4_301_658_112,
++    )
++    inspected = _inspect_exl3_replacement(REAL_CKPT, dummy)
++    assert inspected is not None
++    assert inspected.exl3_codebook == "mul1"
++    assert inspected.device_bytes < 105 * (1 << 30)
++
++    class _FakeGpu:
++        def __init__(self, cap):
++            self.capability = cap
++
++    ctx_103 = ParameterContext(
++        checkpoint=inspected, world_size=1, gpus=(_FakeGpu((10, 3)),)
++    )
++    with pytest.raises(UsageError, match="SM103"):
++        RECIPE.parameters.validate(ctx_103)
++
++    ctx_121 = ParameterContext(
++        checkpoint=inspected, world_size=1, gpus=(_FakeGpu((12, 1)),)
++    )
++    RECIPE.parameters.validate(ctx_121)
++
++    p_off = Glm53Parameters(
++        tiered_moe_offload=RECIPE.parameters.tiered_moe_offload.__class__(
++            enabled=True, offloaded_expert_bytes=171_231_969_280, default_predictor_model="glm53"
++        )
++    )
++    with pytest.raises(UsageError, match="--enable-offload"):
++        p_off.validate(ctx_121)
++
++
++def test_real_glm53_exl3_sample_layers_cuda():
++    if not (REAL_CKPT.is_dir() and torch.cuda.is_available()):
++        pytest.skip("requires CUDA and local GLM-5.3-Flash-EXL3-K2K3")
++    from b12x.gemm.blockscaled import MXFP8LinearWeight
++    from hyperflare_recipes.components.weights import GroupedLinearWeights
++    from hyperflare_recipes.recipes.glm53.model import create_model_tree
++    from hyperflare_recipes.recipes.glm53.vision import VisionWeights
++
++    manifest = inspect_indexed_checkpoint(REAL_CKPT)
++    device = torch.device("cuda:0")
++    shard = TensorParallelShard(0, 1)
++
++    with GlmWeightLoader(manifest, device, shard=shard, expert_activation="a16") as loader:
++        assert loader.is_exl3
++        assert not loader.needs_expert_scale_scratch(45, mtp=True)
++        # lm_head
++        head = loader.load_linear("lm_head", rows=shard.partition(154880, alignment=64))
++        assert isinstance(head, MXFP8LinearWeight)
++        assert head.out_features == 154880 and head.in_features == 4096
++        # L0: KDA + dense MLP
++        a0 = loader.load_attention(0)
++        assert isinstance(a0["input_proj"], GroupedLinearWeights)
++        assert a0["input_proj"].widths == (3 * 8192, 64 + 128)
++        assert a0["conv1d.weight"].shape == (24576, 4)
++        assert a0["conv1d.weight"].dtype == torch.bfloat16
++        assert a0["f_b_proj"].dtype == torch.bfloat16
++        m0 = loader.load_mlp(0)
++        assert isinstance(m0.gate_up, MXFP8LinearWeight)
++        assert isinstance(m0.down, MXFP8LinearWeight)
++        # L3: MLA + K3 MoE
++        a3 = loader.load_attention(3)
++        assert isinstance(a3["qkv_a_proj"], GroupedLinearWeights)
++        assert a3["qkv_a_proj"].widths == (2048, 160)
++        assert a3["kv_b_proj"].shape == (32768, 512) and a3["kv_b_proj"].dtype == torch.bfloat16
++        assert a3["indexer.k_norm.weight"].dtype == torch.bfloat16
++        assert a3["indexer.index_kpool_compress_gate"].dtype == torch.bfloat16
++        assert a3["indexer.index_kpool_compress_ape"].dtype == torch.bfloat16
++        m3 = loader.load_mlp(3)
++        assert m3.router.dtype == torch.bfloat16
++        assert not m3.experts_a4_prefill
++        assert m3.experts.representation.value.trellis.codebook == "mul1"
++        # L6: KDA + K2 MoE
++        m6 = loader.load_mlp(6)
++        assert m6.experts.representation.value.trellis.codebook == "mul1"
++        # L45: MTP
++        mtp = loader.load_mtp(None)
++        assert isinstance(mtp.tensors["eh_proj"], MXFP8LinearWeight)
++        assert mtp.mlp.experts.representation.value.trellis.codebook == "mul1"
++        assert mtp.attention["indexer.k_norm.weight"].dtype == torch.bfloat16
++        del head, a0, m0, a3, m3, m6, mtp
++    torch.cuda.empty_cache()
++
++    # Vision
++    tree = create_model_tree(REAL_CKPT)
++    with _PlainDirectWeightLoader(manifest, device, prefixes=("model.visual.",)) as vloader:
++        vis = VisionWeights.load(tree.model.visual, vloader)
++        assert vis.downsample.shape == (4096, 4096) and vis.downsample.dtype == torch.bfloat16
++        del vis
++    torch.cuda.empty_cache()
++
++
++def test_glm53_exl3_nvfp4_dense_mode(monkeypatch):
++    from hyperflare_recipes.recipes.glm53.exl3 import (
++        glm53_exl3_dense_format,
++        should_use_nvfp4_for_exl3_prefix,
++    )
++
++    monkeypatch.delenv("HYPERFLARE_GLM53_EXL3_DENSE", raising=False)
++    assert glm53_exl3_dense_format() == "mxfp8"
++    assert not should_use_nvfp4_for_exl3_prefix("model.language_model.layers.0.self_attn.qkv_proj")
++
++    monkeypatch.setenv("HYPERFLARE_GLM53_EXL3_DENSE", "nvfp4")
++    assert glm53_exl3_dense_format() == "nvfp4"
++    assert should_use_nvfp4_for_exl3_prefix("model.language_model.layers.0.self_attn.qkv_proj")
++    assert should_use_nvfp4_for_exl3_prefix("model.language_model.layers.3.self_attn.o_proj")
++    assert should_use_nvfp4_for_exl3_prefix("model.language_model.layers.3.mlp.shared_experts.gate_proj")
++    assert not should_use_nvfp4_for_exl3_prefix("model.language_model.layers.3.self_attn.q_a_proj")
++    assert not should_use_nvfp4_for_exl3_prefix("model.language_model.layers.3.self_attn.kv_a_proj_with_mqa")
++    assert not should_use_nvfp4_for_exl3_prefix("lm_head")
++    assert not should_use_nvfp4_for_exl3_prefix("model.language_model.layers.45.self_attn.o_proj")
++
++    if not (REAL_CKPT.is_dir() and torch.cuda.is_available()):
++        return
++
++    from b12x.gemm.blockscaled import MXFP8LinearWeight, NVFP4LinearWeight
++
++    raw_cfg = json.loads((REAL_CKPT / "config.json").read_text())
++    est_nvfp4 = estimate_glm53_exl3_checkpoint_bytes(REAL_CKPT, raw_cfg)
++    monkeypatch.setenv("HYPERFLARE_GLM53_EXL3_DENSE", "mxfp8")
++    est_mxfp8 = estimate_glm53_exl3_checkpoint_bytes(REAL_CKPT, raw_cfg)
++    saved_gib = (est_mxfp8.rank_weights_bytes(1) - est_nvfp4.rank_weights_bytes(1)) / (1024 ** 3)
++    assert 3.0 <= saved_gib <= 4.0, f"unexpected NVFP4 savings: {saved_gib:.2f} GiB"
++
++    monkeypatch.setenv("HYPERFLARE_GLM53_EXL3_DENSE", "nvfp4")
++    manifest = inspect_indexed_checkpoint(REAL_CKPT)
++    device = torch.device("cuda:0")
++    shard = TensorParallelShard(0, 1)
++    with GlmWeightLoader(manifest, device, shard=shard, expert_activation="a16") as loader:
++        head = loader.load_linear("lm_head", rows=shard.partition(154880, alignment=64))
++        assert isinstance(head, MXFP8LinearWeight)
++        a0 = loader.load_attention(0)
++        assert isinstance(a0["input_proj"].parts[0], NVFP4LinearWeight)
++        assert isinstance(a0["o_proj"], NVFP4LinearWeight)
++        m0 = loader.load_mlp(0)
++        assert isinstance(m0.gate_up, NVFP4LinearWeight)
++        assert isinstance(m0.down, NVFP4LinearWeight)
++        a3 = loader.load_attention(3)
++        assert isinstance(a3["qkv_a_proj"].parts[0], MXFP8LinearWeight)
++        assert isinstance(a3["q_b_proj"], MXFP8LinearWeight)
++        assert isinstance(a3["o_proj"], NVFP4LinearWeight)
++        m3 = loader.load_mlp(3)
++        assert isinstance(m3.shared.gate_up, NVFP4LinearWeight)
++        assert isinstance(m3.shared.down, NVFP4LinearWeight)

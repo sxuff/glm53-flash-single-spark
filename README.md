@@ -1,10 +1,11 @@
 # GLM-5.3 Flash on a single Spark
 
-Two flagship single-GB10 (NVIDIA DGX Spark / ASUS Ascent GX10, 128 GB unified RAM) recipes — pick by priority:
+Three flagship single-GB10 (NVIDIA DGX Spark / ASUS Ascent GX10, 128 GB unified RAM) recipes — pick by priority:
 
 | Flagship Lane | Decode (4-prompt mean) | Agentic Edit / Vision+Edit | Cold 32–33K Prefill | KV Cache & Weights | Context (`0 B` swap) | Stack |
 |---|---:|---:|---:|---|---:|---|
 | **[Native EXL3 Mixed-K2/K3](exl3-mixed-k2k3/README.md)** *(new)* | **`48.49`** greedy / **`43.11`** sampled (`38.00 / 34.98` w/o stride) | **`80.3–85.4`** / **`81.4 tok/s`** | `870.8` (`898.3` @ 8K chunk) | **Lossless FP16 MLA KV** + 91.02 GiB `2/3/6-bit` EXL3 + lossless FP16 vision | **`384K`** | 100% open-source patched ExLlamaV3 `1.7.0` + [`serve_exl3.py`](exl3-mixed-k2k3/scripts/serve_exl3.py) |
+| **[HyperFlare EXL3+NVFP4 (Pure Rust)](hyperflare-exl3/README.md)** *(new)* | `31.97` greedy / `32.33` sampled (`46.66` edit) | **`79.9 wall / 90.5 GPU agg tok/s`** (8-agent) · **`379.8 ms`** 59K Turn-2 | **`1,192.7 tok/s`** (58.8K) | **`1.52M` KV pool (`59` prefix slots)** + `90.5 GiB` EXL3 `mul1` + NVFP4 dense + BF16 vision | **`1M` (`1.52M` pool)** | Pure-Rust `flare run` (`27.1s` boot) + patched `hyperflare-recipes` |
 | **[GR8 `opt4`](#gr8-opt4-recipe)** | `44.62` (`45.15` @ `MTP=1`) | `1.70 s` L1 TTFT / 8-session waterfill | **`1,203 tok/s`** | INT4 KV + KindlingAI EXLR8 `bit201` + INT4 DFlash2 + vision | `262K` | Docker + patched GR8 `v1.7.1` + 8G SSD cache |
 
 ## Native EXL3 Mixed-K2/K3 (`exl3-mixed-k2k3/`, Patched ExLlamaV3 `1.7.0` GB10 v3.1)
@@ -27,6 +28,32 @@ bash run.sh
 - **Agentic & Multimodal Edits:** **80.27 tok/s** Turn 1 (cold, 408t), **85.38 tok/s** Turn 2 (`768/877` cached), and **81.37 tok/s** Vision + Agentic Edit (image attached, byte-identical output verified).
 - **Cold Prefill (`cached=0`, `EXL3_HC_PREFILL_MR=1` + `EXL3_RECURRENT_DEVICE_POOL=1`):** **800.2 tok/s** (8K) / **870.8 tok/s** (32K) at `MAX_CHUNK_SIZE=6144` (384K production default, `~655 MiB` extra headroom), or **833.4 / 898.3 tok/s** at `MAX_CHUNK_SIZE=8192`. **5/5** needle recall (1K–32K) and `669.6 ms` 16K Turn-2 cached TTFT (`99.91%` hit).
 - **384K Live Safety (`0 B` swap):** `98.73 GiB` CUDA alloc / `99.24 GiB` reserved, `~9.0 GiB` `MemAvailable`, `MemoryHigh=108G`, `MemoryMax=112G`, `MemorySwapMax=0`. Verified by `python3 exl3-mixed-k2k3/tests/verify_invariants.py --gpu` (all 24 invariants + CUDA kernels bit-exact).
+
+---
+
+## Pure-Rust HyperFlare EXL3 `mul1` + NVFP4 Dense (`hyperflare-exl3/`)
+
+**`27.1s` cold startup**, **`1,517,056` KV tokens** (`10.7 GiB` KV pool, full **`1M` context** per request + `59` shared prefix snapshot slots), **`1,192.7 tok/s`** cold 58.8K prefill (**`379.8 ms`** Turn-2 cached TTFT at `99.96%` hit), **`79.89 wall` / `90.49 GPU agg tok/s`** across **8 concurrent agents** (peak `107.2 GPU tok/s`), **`46.66 tok/s`** verbatim code edits, **`31.97 / 32.33 tok/s`** single-stream decode, **lossless BF16 vision** (`413.9 ms` TTFT), and **tool calling** (`0 B` swap) — using the exact same open [`tekosML/GLM-5.3-Flash-EXL3-91GB`](https://huggingface.co/tekosML/GLM-5.3-Flash-EXL3-91GB) checkpoint ([`hyperflare-exl3/README.md`](hyperflare-exl3/README.md) · [`results/hyperflare-exl3-nvfp4-spark.json`](hyperflare-exl3/results/hyperflare-exl3-nvfp4-spark.json)).
+
+
+![GLM-5.3-Flash HyperFlare EXL3 live capture](hyperflare-exl3/assets/glm53-hyperflare-exl3-live.png)
+
+> Real-time 1080p 60fps capture ([`hyperflare-exl3/assets/glm53-hyperflare-exl3-live.mp4`](hyperflare-exl3/assets/glm53-hyperflare-exl3-live.mp4)): **`44.9 tok/s`** avg / **`49.9 tok/s`** peak (`590` tokens in `13.1 s`, `85%` MTP acceptance) streamed live from pure-Rust `flare run`.
+
+### Run it (HyperFlare EXL3)
+
+```bash
+git clone https://github.com/sxuff/glm53-flash-single-spark.git
+cd glm53-flash-single-spark/hyperflare-exl3
+bash run.sh --check   # preflight check (patch SHA-256, SM121, RAM, disk)
+bash run.sh           # builds patched stack, exports persistent core, serves via pure-Rust `flare run` on :8000
+```
+
+### Highlights (`hyperflare-exl3`)
+
+- **Native `b12x` EXL3 `mul1` MoE + on-the-fly NVFP4 dense (`HYPERFLARE_GLM53_EXL3_DENSE=nvfp4`):** Routed K2/K3 experts load directly into `b12x` W4A16 Trellis MoE (`cos=0.999998`); large non-routed K6 linears pack on the fly into NVFP4 W4A16 (saving `3.17 GiB` RAM and `-15 ms/step`), while `lm_head`, MLA `q_a`/`q_b`/`kv_a`, and MTP L45 stay lossless MXFP8 (`52/52` unit + live CUDA tests passing).
+- **Zero-Python serving & huge context:** Pure-Rust `flare run` drops PyTorch runtime overhead, booting `90.5 GiB` weights in **`27.1s`** and allocating **`1.52M` KV tokens** + `59` prefix snapshot slots with `7.5 GiB MemAvailable` and `0 B` swap.
+- **Long-context prefill & multi-agent serving:** **`1,152.2 tok/s`** (14.5K) and **`1,192.7 tok/s`** (58.8K) true cold prefill (`cached=0`, 2/2 needle recall PASS), **`379.8 ms`** 58.8K Turn-2 cached TTFT (`99.96%` hit), **`57.28 wall / 64.56 GPU`** (4-agent), and **`79.89 wall / 90.49 GPU agg tok/s`** (8-agent).
 
 ---
 

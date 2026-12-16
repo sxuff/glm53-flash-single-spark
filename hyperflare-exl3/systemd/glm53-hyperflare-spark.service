@@ -1,0 +1,22 @@
+[Unit]
+Description=GLM-5.3-Flash Pure-Rust HyperFlare EXL3+NVFP4 Spark Server (1.52M KV, Vision, 8-agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitMEMLOCK=infinity
+Environment=HOST=0.0.0.0
+Environment=PORT=8000
+Environment=GPUS=0
+Environment=FLARE_CORE_NAME=GLM-5.3-Flash-EXL3-K2K3
+Environment=MTP_DRAFT_TOKENS=3
+ExecStart=%h/glm53-flash-single-spark/hyperflare-exl3/scripts/serve_flare.sh
+Restart=on-failure
+RestartSec=5
+MemoryHigh=112G
+MemoryMax=116G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

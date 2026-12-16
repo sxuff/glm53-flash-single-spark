@@ -1,0 +1,20 @@
+{
+  "nTok": 590,
+  "avg_tok_s": 44.92,
+  "peak_tok_s": 49.92,
+  "ttft_ms": 741,
+  "decode_s": 13.112,
+  "server_timings": {
+    "cache_n": 0,
+    "prompt_n": 444,
+    "prompt_ms": 715.781583,
+    "prompt_per_token_ms": 1.6121206824324323,
+    "prompt_per_second": 620.3009556897191,
+    "predicted_n": 590,
+    "predicted_ms": 13110.378427,
+    "predicted_per_token_ms": 22.25870700679117,
+    "predicted_per_second": 44.92623941250937,
+    "draft_n": 499,
+    "draft_n_accepted": 423
+  }
+}

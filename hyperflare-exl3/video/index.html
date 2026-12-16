@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GLM-5.3-Flash · HyperFlare EXL3 Live Spark Capture</title>
+<style>
+:root {
+  --bg: #07090c; --panel: #0e1217; --line: #1c232c; --text: #e6edf3; --dim: #7d8794; --faint: #4a5361;
+  --accent: #5eead4; --accent2: #a78bfa; --warm: #fbbf24;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1920px; height: 1080px; background: var(--bg); color: var(--text); overflow: hidden;
+  font-family: "Segoe UI", Inter, system-ui, sans-serif;
+}
+body::before {
+  content: ""; position: fixed; inset: 0; pointer-events: none;
+  background: radial-gradient(920px 520px at 78% 8%, rgba(94,234,212,.09), transparent 70%),
+              radial-gradient(820px 600px at 10% 100%, rgba(167,139,250,.08), transparent 70%);
+}
+.top {
+  position: absolute; left: 64px; right: 64px; top: 42px;
+  display: flex; align-items: center; gap: 20px;
+}
+.title { font-size: 40px; font-weight: 700; letter-spacing: -0.6px; white-space: nowrap; }
+.chips { display: flex; gap: 9px; flex-wrap: nowrap; }
+.chip {
+  font-size: 15px; color: #c9d3de; border: 1px solid var(--line);
+  background: rgba(255,255,255,.025); padding: 7px 13px; border-radius: 999px; white-space: nowrap;
+}
+.chip b { color: var(--accent); font-weight: 600; }
+.live {
+  margin-left: auto; display: flex; align-items: center; gap: 10px;
+  font-size: 16px; color: var(--dim); letter-spacing: 2px; text-transform: uppercase; white-space: nowrap;
+}
+.dot {
+  width: 11px; height: 11px; border-radius: 50%;
+  background: #ef4444; box-shadow: 0 0 12px #ef4444; animation: pulse 1.2s infinite;
+}
+.done .dot { background: var(--accent); box-shadow: 0 0 12px var(--accent); animation: none; }
+@keyframes pulse { 50% { opacity: .35; } }
+
+.main {
+  position: absolute; left: 64px; top: 122px; width: 1210px; bottom: 56px;
+  display: flex; flex-direction: column; gap: 18px;
+}
+.prompt {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  padding: 16px 24px; font-size: 18px; line-height: 1.42; color: #cfd8e3;
+  max-height: 156px; overflow: hidden;
+}
+.prompt .who {
+  font-size: 13px; letter-spacing: 2px; color: var(--dim); text-transform: uppercase; margin-bottom: 7px;
+}
+.out {
+  position: relative; flex: 1; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 16px; overflow: hidden;
+}
+.out .who {
+  position: absolute; top: 16px; left: 24px; font-size: 13px;
+  letter-spacing: 2px; color: var(--dim); text-transform: uppercase; z-index: 2;
+}
+.scroll {
+  position: absolute; left: 0; right: 0; top: 44px; bottom: 0;
+  overflow: hidden; padding: 6px 24px 24px;
+}
+#text {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 18.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+  font-variant-ligatures: none; font-feature-settings: "calt" 0, "liga" 0;
+}
+#think { color: #6b7686; font-style: italic; }
+#answer { color: var(--text); }
+.cursor {
+  display: inline-block; width: 10px; height: 21px; background: var(--accent);
+  vertical-align: -3px; margin-left: 2px; animation: blink .8s steps(1) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+.fade {
+  position: absolute; left: 0; right: 0; top: 44px; height: 38px;
+  background: linear-gradient(var(--panel), transparent); z-index: 1;
+}
+
+.side {
+  position: absolute; right: 64px; top: 122px; width: 520px; bottom: 56px;
+  display: flex; flex-direction: column; gap: 16px;
+}
+.card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px 24px;
+}
+.label {
+  font-size: 13px; letter-spacing: 2px; color: var(--dim); text-transform: uppercase;
+  display: flex; justify-content: space-between; align-items: center;
+}
+.big {
+  font-size: 138px; font-weight: 700; letter-spacing: -5px; line-height: 1; margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+  background: linear-gradient(180deg, #ffffff, #9ff3e6);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.unit { font-size: 22px; color: var(--accent); margin-top: 4px; }
+.sub { font-size: 15px; color: var(--dim); margin-top: 8px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.num {
+  font-size: 44px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; line-height: 1.05;
+}
+.num small { font-size: 18px; color: var(--dim); font-weight: 500; margin-left: 4px; }
+.num.peak { color: var(--accent); }
+.num.avg { color: var(--accent2); }
+.mini { font-size: 13px; color: var(--faint); margin-top: 5px; font-variant-numeric: tabular-nums; }
+.chart-card { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.legend { display: flex; gap: 14px; font-size: 12px; letter-spacing: 0.6px; color: var(--dim); text-transform: none; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+canvas { width: 100%; flex: 1; min-height: 185px; display: block; margin-top: 10px; }
+
+.foot {
+  position: absolute; left: 64px; right: 64px; bottom: 18px;
+  font-size: 14px; color: var(--faint); display: flex; justify-content: space-between;
+}
+.done .big {
+  background: linear-gradient(180deg, #fff7d6, #fbbf24);
+  -webkit-background-clip: text; background-clip: text;
+}
+.done .cursor { display: none; }
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="title">GLM-5.3-Flash · HyperFlare EXL3</div>
+  <div class="chips">
+    <span class="chip">1× <b>GB10 Spark</b></span>
+    <span class="chip">Pure-Rust <b>flare run</b></span>
+    <span class="chip"><b>90.5 GiB</b> EXL3+NVFP4</span>
+    <span class="chip"><b>1.52M</b> KV · 0 B swap</span>
+    <span class="chip"><b>MTP</b> k=3</span>
+  </div>
+  <div class="live"><span class="dot"></span><span id="status">real-time capture</span></div>
+</div>
+
+<div class="main">
+  <div class="prompt"><div class="who">prompt</div><div id="prompt"></div></div>
+  <div class="out"><div class="who">model output · streaming</div><div class="fade"></div>
+    <div class="scroll" id="scroll"><div id="text"><span id="think"></span><span id="answer"></span><span class="cursor"></span></div></div>
+  </div>
+</div>
+
+<div class="side" id="side">
+  <div class="card">
+    <div class="label"><span id="herolabel">decode speed · live</span><span id="elapsedTop">0.0s</span></div>
+    <div class="big" id="tps">0.0</div>
+    <div class="unit">tokens / second</div>
+    <div class="sub" id="tpsnote">waiting for first token…</div>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <div class="label">peak</div>
+      <div class="num peak" id="peak">0.0<small>t/s</small></div>
+      <div class="mini" id="peaknote">1.5 s rolling max</div>
+    </div>
+    <div class="card">
+      <div class="label">average</div>
+      <div class="num avg" id="avg">0.0<small>t/s</small></div>
+      <div class="mini" id="avgnote">cumulative mean</div>
+    </div>
+    <div class="card">
+      <div class="label">tokens</div>
+      <div class="num" id="ntok">0</div>
+      <div class="mini" id="toknote">elapsed 0.0 s</div>
+    </div>
+    <div class="card">
+      <div class="label">first token</div>
+      <div class="num" id="ttft">–<small>ms</small></div>
+      <div class="mini" id="mtpnote">MTP k=3 active</div>
+    </div>
+  </div>
+  <div class="card chart-card">
+    <div class="label">
+      <span>tokens / s over time</span>
+      <span class="legend">
+        <span><i class="sw" style="background:#5eead4"></i>live</span>
+        <span><i class="sw" style="background:#a78bfa"></i><em id="avgleg" style="font-style:normal">avg</em></span>
+      </span>
+    </div>
+    <canvas id="chart" width="936" height="400"></canvas>
+  </div>
+</div>
+
+<div class="foot">
+  <span>HyperFlare Pure-Rust · tekosML/GLM-5.3-Flash-EXL3-91GB (b12x mul1 K2/K3 MoE + NVFP4 dense · 27.1s boot · 1,193 t/s 59K prefill · 80–90 agg t/s @ 8-agent)</span>
+  <span>speed = (tokens − 1) / (last − first token time)</span>
+</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const API = params.get('api') || '';
+const MODEL = params.get('model') || 'GLM-5.3-Flash';
+const MAXTOK = +(params.get('max') || 650);
+const DEFAULT_CODE = `from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+@dataclass
+class TaskItem:
+    task_id: int
+    title: str
+    priority: int
+    completed: bool = False
+    tags: Optional[List[str]] = None
+
+class TaskManager:
+    def __init__(self) -> None:
+        self._tasks: Dict[int, TaskItem] = {}
+        self._next_id: int = 1
+
+    def add_task(self, title: str, priority: int = 1, tags: Optional[List[str]] = None) -> TaskItem:
+        item = TaskItem(task_id=self._next_id, title=title, priority=priority, tags=tags or [])
+        self._tasks[self._next_id] = item
+        self._next_id += 1
+        return item
+
+    def complete_task(self, task_id: int) -> bool:
+        if task_id not in self._tasks:
+            return False
+        self._tasks[task_id].completed = True
+        return True
+
+    def delete_task(self, task_id: int) -> bool:
+        return self._tasks.pop(task_id, None) is not None
+
+    def list_pending(self) -> List[TaskItem]:
+        return sorted(
+            [t for t in self._tasks.values() if not t.completed],
+            key=lambda t: (-t.priority, t.task_id),
+        )
+
+    def find_by_tag(self, tag: str) -> List[TaskItem]:
+        return [t for t in self._tasks.values() if t.tags and tag in t.tags]
+
+    def summary(self) -> Dict[str, int]:
+        total = len(self._tasks)
+        done = sum(1 for t in self._tasks.values() if t.completed)
+        return {"total": total, "completed": done, "pending": total - done}`;
+const PROMPT = params.get('prompt') ||
+  'Refactor TaskManager: change default priority in add_task from 1 to 2, add a clear_completed() -> int method, and reproduce the ENTIRE Python file verbatim with no commentary.\n\n```python\n' + DEFAULT_CODE + '\n```';
+document.getElementById('prompt').textContent = params.get('label') ||
+  'Refactor TaskManager (44-line Python file): change default priority from 1 to 2, add clear_completed() -> int, and reproduce the entire Python file verbatim with no commentary.';
+
+const $ = id => document.getElementById(id);
+let t0 = 0, tFirst = 0, tLast = 0, nTok = 0;
+let peakTps = 0, peakPoint = null, avgTps = 0, liveTps = 0;
+let samples = [], series = [], done = false, serverTimings = null;
+
+function fmt(n) { return n.toLocaleString('en-US'); }
+
+function draw() {
+  const c = $('chart'), g = c.getContext('2d'), W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+
+  const maxObserved = Math.max(peakTps, ...series.map(s => s[1]), 40);
+  const ymax = maxObserved <= 54 ? 60 : maxObserved <= 72 ? 80 : maxObserved <= 92 ? 100 : 120;
+  const step = ymax <= 60 ? 15 : 20;
+  const padL = 52, padR = 16, padT = 18, padB = 28;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+
+  g.strokeStyle = '#1c232c'; g.lineWidth = 1.5;
+  g.font = '20px "Segoe UI", system-ui, sans-serif'; g.fillStyle = '#5c6675';
+  for (let y = 0; y <= ymax; y += step) {
+    const py = padT + plotH - (y / ymax) * plotH;
+    g.beginPath(); g.moveTo(padL, py); g.lineTo(W - padR, py); g.stroke();
+    g.fillText(String(y), 6, py + 7);
+  }
+
+  if (series.length < 2) return;
+  const tmax = Math.max(8, series[series.length - 1][0]);
+  const X = t => padL + (t / tmax) * plotW;
+  const Y = v => padT + plotH - (Math.min(v, ymax) / ymax) * plotH;
+
+  // Area fill under live curve
+  const grad = g.createLinearGradient(0, padT, 0, padT + plotH);
+  grad.addColorStop(0, 'rgba(94,234,212,.36)');
+  grad.addColorStop(1, 'rgba(94,234,212,0)');
+  g.beginPath();
+  g.moveTo(X(series[0][0]), padT + plotH);
+  for (const [t, v] of series) g.lineTo(X(t), Y(v));
+  g.lineTo(X(series[series.length - 1][0]), padT + plotH);
+  g.closePath();
+  g.fillStyle = grad;
+  g.fill();
+
+  // Dashed horizontal cumulative average line (value displayed cleanly in header legend)
+  if (avgTps > 0) {
+    const ay = Y(avgTps);
+    g.save();
+    g.setLineDash([8, 7]);
+    g.strokeStyle = 'rgba(167,139,250,.85)';
+    g.lineWidth = 2.5;
+    g.beginPath(); g.moveTo(padL, ay); g.lineTo(W - padR, ay); g.stroke();
+    g.restore();
+    $('avgleg').textContent = `avg ${avgTps.toFixed(1)}`;
+  }
+
+  // Live tok/s curve
+  g.beginPath();
+  for (const [i, [t, v]] of series.entries()) {
+    if (i === 0) g.moveTo(X(t), Y(v));
+    else g.lineTo(X(t), Y(v));
+  }
+  g.strokeStyle = '#5eead4';
+  g.lineWidth = 4;
+  g.lineJoin = 'round';
+  g.stroke();
+
+  // Glowing peak marker
+  if (peakPoint) {
+    const px = X(peakPoint[0]), py = Y(peakPoint[1]);
+    g.beginPath(); g.arc(px, py, 9, 0, Math.PI * 2);
+    g.fillStyle = 'rgba(94,234,212,.25)'; g.fill();
+    g.beginPath(); g.arc(px, py, 4.5, 0, Math.PI * 2);
+    g.fillStyle = '#5eead4'; g.fill();
+  }
+
+  // X-axis elapsed label
+  g.fillStyle = '#4a5361';
+  g.font = '18px "Segoe UI", system-ui, sans-serif';
+  g.fillText('0s', padL, H - 4);
+  g.fillText(`${tmax.toFixed(0)}s`, W - padR - 32, H - 4);
+}
+
+function tick() {
+  const now = performance.now();
+  if (t0) {
+    const sec = (((done ? tLast : now) - t0) / 1000).toFixed(1);
+    $('elapsedTop').textContent = sec + 's';
+    $('toknote').textContent = `elapsed ${sec} s`;
+  }
+  if (nTok > 1 && tLast > tFirst) {
+    avgTps = (nTok - 1) / ((tLast - tFirst) / 1000);
+    $('avg').innerHTML = avgTps.toFixed(1) + '<small>t/s</small>';
+    if (done) {
+      liveTps = avgTps;
+    } else {
+      const w = samples.filter(s => s[0] >= now - 1500);
+      liveTps = w.length > 1
+        ? (w[w.length - 1][1] - w[0][1]) / Math.max((w[w.length - 1][0] - w[0][0]) / 1000, 0.05)
+        : avgTps;
+      if (now - tFirst < 900) liveTps = avgTps;
+    }
+    if (isFinite(liveTps) && liveTps > 0) $('tps').textContent = liveTps.toFixed(1);
+    if (peakTps > 0) $('peak').innerHTML = peakTps.toFixed(1) + '<small>t/s</small>';
+  }
+  $('ntok').textContent = fmt(nTok);
+  draw();
+  if (!done) requestAnimationFrame(tick);
+}
+
+async function run() {
+  t0 = performance.now();
+  requestAnimationFrame(tick);
+  const body = {
+    model: MODEL,
+    messages: [{ role: 'user', content: PROMPT }],
+    stream: true,
+    stream_options: { include_usage: true, continuous_usage_stats: true },
+    max_tokens: MAXTOK,
+    temperature: 0,
+  };
+  const r = await fetch(API + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const rd = r.body.getReader(), dec = new TextDecoder();
+  let buf = '';
+  const scroll = $('scroll');
+  let lastSeriesT = 0;
+
+  while (true) {
+    const { value, done: d } = await rd.read();
+    if (d) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') continue;
+      const j = JSON.parse(data);
+      const now = performance.now();
+      if (j.usage && j.usage.completion_tokens != null) nTok = j.usage.completion_tokens;
+      if (j.timings) serverTimings = j.timings;
+      const c = j.choices && j.choices[0];
+      if (!c) continue;
+      const delta = c.delta || {};
+      const th = delta.reasoning_content || delta.reasoning, tx = delta.content;
+      if (th || tx) {
+        if (!tFirst) {
+          tFirst = now;
+          $('ttft').innerHTML = Math.round(now - t0) + '<small>ms</small>';
+          $('tpsnote').textContent = 'trailing 1.5 s window';
+        }
+        tLast = now;
+        samples.push([now, nTok]);
+        if (th) $('think').textContent += th;
+        if (tx) {
+          if (!$('answer').textContent && $('think').textContent) $('think').textContent += '\n\n';
+          $('answer').textContent += tx;
+        }
+        scroll.scrollTop = scroll.scrollHeight;
+        const t = (now - tFirst) / 1000;
+        if (t - lastSeriesT >= 0.2 && nTok > 4) {
+          const w = samples.filter(s => s[0] >= now - 1500);
+          const v = w.length > 1
+            ? (w[w.length - 1][1] - w[0][1]) / Math.max((w[w.length - 1][0] - w[0][0]) / 1000, 0.05)
+            : (nTok - 1) / Math.max(t, 0.01);
+          if (isFinite(v) && v > 0) {
+            series.push([t, v]);
+            if (t >= 1.2 && v > peakTps) {
+              peakTps = v;
+              peakPoint = [t, v];
+              $('peaknote').textContent = `at t = ${t.toFixed(1)} s`;
+            }
+          }
+          lastSeriesT = t;
+        }
+      }
+    }
+  }
+
+  done = true;
+  document.body.classList.add('done');
+  $('status').textContent = 'capture complete';
+  $('herolabel').textContent = 'decode speed · final avg';
+  const final = (nTok - 1) / ((tLast - tFirst) / 1000);
+  avgTps = final;
+  if (peakTps < final) peakTps = final;
+  $('tps').textContent = final.toFixed(1);
+  $('avg').innerHTML = final.toFixed(1) + '<small>t/s</small>';
+  $('peak').innerHTML = peakTps.toFixed(1) + '<small>t/s</small>';
+  let extra = '';
+  if (serverTimings && serverTimings.draft_n > 0) {
+    const acc = (100 * serverTimings.draft_n_accepted / serverTimings.draft_n).toFixed(0);
+    $('mtpnote').textContent = `MTP ${acc}% accepted`;
+    extra = ` · MTP ${acc}% accepted`;
+  }
+  $('tpsnote').textContent = `${fmt(nTok)} tokens in ${((tLast - tFirst) / 1000).toFixed(1)} s${extra}`;
+  const totalSec = ((tLast - t0) / 1000).toFixed(1);
+  $('elapsedTop').textContent = totalSec + 's';
+  $('toknote').textContent = `elapsed ${totalSec} s`;
+  $('ntok').textContent = fmt(nTok);
+  draw();
+
+  window.__result = {
+    nTok,
+    avg_tok_s: +final.toFixed(2),
+    peak_tok_s: +peakTps.toFixed(2),
+    ttft_ms: Math.round(tFirst - t0),
+    decode_s: +((tLast - tFirst) / 1000).toFixed(3),
+    server_timings: serverTimings,
+  };
+}
+
+window.startRun = () => run().catch(e => {
+  $('tpsnote').textContent = 'error: ' + e;
+  window.__result = { error: String(e) };
+});
+draw();
+if (params.get('auto') === '1') setTimeout(window.startRun, 800);
+</script>
+</body>
+</html>

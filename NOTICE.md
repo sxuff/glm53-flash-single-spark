@@ -60,3 +60,13 @@ The `exl3-mixed-k2k3/` lane pins and patches the MIT-licensed upstream ExLlamaV3
 - Model repository: `tekosML/GLM-5.3-Flash-EXL3-91GB`
 - Model revision: `fccd22498300804272b6eb7df8e3d4b0b4d4ee67`
 - Patch: `exl3-mixed-k2k3/patches/exllamav3_gb10_glm53.patch` (MIT)
+
+## Pure-Rust HyperFlare EXL3 lane
+
+The `hyperflare-exl3/` lane pins and patches the Apache-2.0 upstream HyperFlare stack:
+
+- Runtime: https://github.com/NVIDIA/hyperflare-inference (commit `c9c0c36410adef787062a47f178e0089035dab3e`, Apache-2.0)
+- Recipes: https://github.com/local-inference-lab/hyperflare-recipes (commit `58c86ad8f931b2b603a00323cc8a009b7f67c981`, Apache-2.0)
+- FlashInfer (`b12x` `mul1`): https://github.com/local-inference-lab/flashinfer (commit `03328b4a663864ef233962fa633f28043ef5acdd`, Apache-2.0)
+- Model repository: `tekosML/GLM-5.3-Flash-EXL3-91GB` (revision `fccd22498300804272b6eb7df8e3d4b0b4d4ee67`)
+- Patch: `hyperflare-exl3/patches/hyperflare_recipes_glm53_exl3.patch` (Apache-2.0)
