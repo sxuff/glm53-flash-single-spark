@@ -1,0 +1,55 @@
+{
+  "base": "http://127.0.0.1:8000",
+  "model": "glm-5.3-flash",
+  "quality_gates": {
+    "exact_math": {
+      "pass": true,
+      "completion_tokens": 122,
+      "decode_tps": 39.7,
+      "tail": "313 \u00d7 307 = 96,091  \n96,091 + 129 \u2212 137 = 96,083  \n\n96083"
+    },
+    "parallel_tools": {
+      "pass": true,
+      "tool_calls": [
+        {
+          "id": "call_03d6ae56a8731ee093c6ed28781a69ef",
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Tokyo\"}"
+        },
+        {
+          "id": "call_345c1dee5c6c3444e218110df27d1f29",
+          "name": "get_local_time",
+          "arguments": "{\"timezone\":\"Asia/Tokyo\"}"
+        }
+      ],
+      "finish_reason": "tool_calls"
+    },
+    "vision_1img_red_circle": {
+      "pass": true,
+      "ttft_s": 0.365,
+      "decode_tps": 34.23,
+      "content": "The image shows a **red circle** centered on a white background."
+    },
+    "vision_2img_compare": {
+      "pass": true,
+      "ttft_s": 0.444,
+      "decode_tps": 39.47,
+      "content": "Based on the two images:\n\n* **Image 1:** A **red circle**\n* **Image 2:** A **blue square**"
+    },
+    "vision_512x256_stripes": {
+      "pass": true,
+      "ttft_s": 0.4,
+      "decode_tps": 34.78,
+      "content": "The three horizontal stripes in this image, from top to bottom, are:\n\n1. **Green** (top stripe)\n2. **Blue** (middle stripe)\n3. **Red** (bottom stripe)"
+    },
+    "niah_138k": {
+      "pass": true,
+      "prompt_tokens": 335950,
+      "completion_tokens": 86,
+      "ttft_s": 202.765,
+      "prefill_tps": 1656.8,
+      "decode_tps": 41.69,
+      "content": "ATLAS-8319-COBALT"
+    }
+  }
+}

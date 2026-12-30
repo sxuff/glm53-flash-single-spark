@@ -1,12 +1,36 @@
 # GLM-5.3 Flash on a single Spark
 
-Three flagship single-GB10 (NVIDIA DGX Spark / ASUS Ascent GX10, 128 GB unified RAM) recipes — pick by priority:
+Four flagship single-GB10 (NVIDIA DGX Spark / ASUS Ascent GX10, 128 GB unified RAM) recipes — pick by priority:
 
-| Flagship Lane | Decode (4-prompt mean) | Agentic Edit / Vision+Edit | Cold 32–33K Prefill | KV Cache & Weights | Context (`0 B` swap) | Stack |
+| Flagship Lane | Decode (4-prompt mean) | Agentic / Multi-Turn / Concurrent | Cold 32–33K Prefill | KV Cache & Weights | Context (`0 B` swap) | Stack |
 |---|---:|---:|---:|---|---:|---|
-| **[Native EXL3 Mixed-K2/K3](exl3-mixed-k2k3/README.md)** *(new)* | **`48.49`** greedy / **`43.11`** sampled (`38.00 / 34.98` w/o stride) | **`80.3–85.4`** / **`81.4 tok/s`** | `870.8` (`898.3` @ 8K chunk) | **Lossless FP16 MLA KV** + 91.02 GiB `2/3/6-bit` EXL3 + lossless FP16 vision | **`384K`** | 100% open-source patched ExLlamaV3 `1.7.0` + [`serve_exl3.py`](exl3-mixed-k2k3/scripts/serve_exl3.py) |
-| **[HyperFlare EXL3+NVFP4 (Pure Rust)](hyperflare-exl3/README.md)** *(new)* | `31.97` greedy / `32.33` sampled (`46.66` edit) | **`79.9 wall / 90.5 GPU agg tok/s`** (8-agent) · **`379.8 ms`** 59K Turn-2 | **`1,192.7 tok/s`** (58.8K) | **`1.52M` KV pool (`59` prefix slots)** + `90.5 GiB` EXL3 `mul1` + NVFP4 dense + BF16 vision | **`1M` (`1.52M` pool)** | Pure-Rust `flare run` (`27.1s` boot) + patched `hyperflare-recipes` |
-| **[GR8 `opt4`](#gr8-opt4-recipe)** | `44.62` (`45.15` @ `MTP=1`) | `1.70 s` L1 TTFT / 8-session waterfill | **`1,203 tok/s`** | INT4 KV + KindlingAI EXLR8 `bit201` + INT4 DFlash2 + vision | `262K` | Docker + patched GR8 `v1.7.1` + 8G SSD cache |
+| **[HyperFlare TrellisMX 2.375bpw QEC + DFlash2](hyperflare-trellismx/README.md)** *(Dec 30 — new)* | `40.23` (`mc=4`) / `41.19` (`mc=8`) (**+26–29%** vs HyperFlare EXL3) | **`1.27 s`** L1 TTFT (`33.7 s` wall) · **`32.8 tok/s`** L4 · **`59.4 tok/s`** agg ×8 · **47.8 tok/s** @ 144K NIAH | **`1,715–1,821 tok/s`** (**flat `1,811`** to 128K; **`1,803`** @ 144K) | **Lossless KV** + **2.375 bpw Dual-Trellis QEC (`0.045 nats KLD`)** + MXFP8 dense/DFlash2 (`MTP=7`) + BF16 vision | **`254K` (`mc=4`) → `965K` (`mc=2`)** (`336K` NIAH PASS) | **100% stock pure-Rust `flare run`** (`27.4 s` boot) + 2 export-time TP4→TP1 patches |
+| **[Native EXL3 Mixed-K2/K3](exl3-mixed-k2k3/README.md)** | **`48.49`** greedy / **`43.11`** sampled (`38.00 / 34.98` w/o stride) | **`80.3–85.4`** / **`81.4 tok/s`** (edit / vision+edit) | `870.8` (`898.3` @ 8K chunk) | **Lossless FP16 MLA KV** + 91.02 GiB `2/3/6-bit` EXL3 + lossless FP16 vision | **`384K`** | 100% open-source patched ExLlamaV3 `1.7.0` + [`serve_exl3.py`](exl3-mixed-k2k3/scripts/serve_exl3.py) |
+| **[HyperFlare EXL3+NVFP4 (Pure Rust)](hyperflare-exl3/README.md)** | `31.97` greedy / `32.33` sampled (`46.66` edit) | **`79.9 wall / 90.5 GPU agg tok/s`** (8-agent) · **`379.8 ms`** 59K Turn-2 | `1,192.7 tok/s` (58.8K) | **`1.52M` KV pool (`59` prefix slots)** + `90.5 GiB` EXL3 `mul1` + NVFP4 dense + BF16 vision | **`1M` (`1.52M` pool)** | Pure-Rust `flare run` (`27.1s` boot) + patched `hyperflare-recipes` |
+| **[GR8 `opt4`](#gr8-opt4-recipe)** | `44.62` (`45.15` @ `MTP=1`) | `1.70 s` L1 TTFT / **8-session L8 (`188.8 s`, `85.1%` cached)** | `1,203 tok/s` | INT4 KV + KindlingAI EXLR8 `bit201` + INT4 DFlash2 + vision | `262K` | Docker + patched GR8 `v1.7.1` + 8G SSD cache |
+
+## HyperFlare TrellisMX `2.375bpw QEC` + `DFlash2` (`hyperflare-trellismx/`, Dec 30 Pure-Rust `flare`)
+
+First **TP=1 single-GB10 port** of [`brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC`](https://huggingface.co/brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) (`2.375 bpw` 4-rate `{k2, p25, k3, k4}` Dual-Trellis QEC, `0.045 nats KLD` vs BF16) + [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2) (`block_size=8`, `MTP=7`, MXFP8 linear projections + NVFP4 draft head) with **native BF16 vision**, **lossless KV cache**, and **100% unmodified stock Dec 30 pure-Rust `flare`** ([`hyperflare-trellismx/README.md`](hyperflare-trellismx/README.md) · [`results/2026-12-30-gx10-hyperflare/`](hyperflare-trellismx/results/2026-12-30-gx10-hyperflare/)).
+
+### Run it (HyperFlare TrellisMX)
+
+```bash
+git clone https://github.com/sxuff/glm53-flash-single-spark.git
+cd glm53-flash-single-spark/hyperflare-trellismx
+# After applying the two export-time patches + one-time warmup & export (see hyperflare-trellismx/README.md):
+systemd-run --user --unit=glm53-v2-flare --property=LimitMEMLOCK=infinity \
+  bash scripts/serve_glm53_v2.sh
+```
+
+### Highlights (`hyperflare-trellismx`)
+
+- **Fastest cold prefill on a single Spark:** **`1,715.0 tok/s`** (`mc=4, 110G`) / **`1,820.6 tok/s`** (`mc=8, 111G`) on GR8 `opt4`'s exact 33K cold prefill probes (**+42.6% to +51.3%** vs GR8 `opt4`'s `1,203 tok/s`, **+44% to +53%** vs `hyperflare-exl3`), staying rock-flat at **`1,688 → 1,814 → 1,811 tok/s`** from 4K through 128K (`128K` in `72.1 s`).
+- **Highest precision + native DFlash2 decode:** **`40.23 tok/s`** (`mc=4`) / **`41.19 tok/s`** (`mc=8`) on the 4-prompt GR8 decode suite (**+25.8% to +28.8%** over `hyperflare-exl3`'s `31.97 tok/s`), scaling to **`57.9 / 59.4 tok/s`** aggregate at `×4 / ×8` concurrency, with **3/3 native Vision VQA**, **parallel tool calling**, and **exact math (`49.6 tok/s`)** all passing.
+- **Long-context NIAH & lossless KV:** Passes **`143,550`-token NIAH (`ATLAS-8319-COBALT`)** at **`1,802.6 tok/s` prefill (`79.6 s` TTFT)** and **`47.83 tok/s` decode** (**+57.4% prefill / +28.5% decode** vs GR8 `opt4`'s 139K NIAH) in the default `mc=4, 110G` profile (`253,952` KV tokens, `5.0 GiB` min `MemAvailable`, `0 B` swap); and passes **`335,950`-token NIAH** (`1,656.8 tok/s` PF, `41.69 tok/s` dec) in the `mc=2, 113G` extended-KV profile (**`965,120` lossless KV tokens**).
+- **Lossless TP4→TP1 merge + inline CSF (`0` runtime forks):** Two small export-time patches ([`01-flashinfer-glm53-tp1-trellismx.patch`](hyperflare-trellismx/patches/01-flashinfer-glm53-tp1-trellismx.patch), [`02-recipes-glm53-tp1-trellismx.patch`](hyperflare-trellismx/patches/02-recipes-glm53-tp1-trellismx.patch)) merge the 4-rank TP4 sidecars losslessly (`cos >= 0.999976` vs exact TP4 AllReduce on real Layer 3) with `csf_inline_scales=True` (`2,023 MiB/layer` = `82.97 GiB` routed experts), export `57` PDL-compiled CUDA graphs (`NO_COMPILE=0`), and boot on stock `flare run` in **`27.4 s`** (**−33%** vs GR8 `opt4`'s `41 s`).
+
+---
 
 ## Native EXL3 Mixed-K2/K3 (`exl3-mixed-k2k3/`, Patched ExLlamaV3 `1.7.0` GB10 v3.1)
 

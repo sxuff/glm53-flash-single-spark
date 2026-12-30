@@ -1,0 +1,122 @@
+{
+  "base": "http://127.0.0.1:8000",
+  "model": "glm-5.3-flash",
+  "config": "mc=4,MEMORY_LIMIT=110G,MTP=7,balanced",
+  "quality_gates": {
+    "exact_math": {
+      "pass": true,
+      "completion_tokens": 415,
+      "decode_tps": 49.59,
+      "tail": "+ 2,191\n= **96,091**\n\n**Step 2: Add 129**\n\n96,091 + 129 = 96,220\n\n**Step 3: Subtract 137**\n\n96,220 \u2212 137 = 96,083\n\n96083"
+    },
+    "parallel_tools": {
+      "pass": true,
+      "tool_calls": [
+        {
+          "id": "call_0707162a1401c4b4fecfcf15828c011d",
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Tokyo\"}"
+        },
+        {
+          "id": "call_424472048d65937c621e1bc0f46b5463",
+          "name": "get_local_time",
+          "arguments": "{\"timezone\":\"Asia/Tokyo\"}"
+        }
+      ],
+      "finish_reason": "tool_calls"
+    },
+    "vision_1img_red_circle": {
+      "pass": true,
+      "ttft_s": 0.351,
+      "decode_tps": 33.42,
+      "content": "A **red circle** is shown in the image."
+    },
+    "vision_2img_compare": {
+      "pass": true,
+      "ttft_s": 0.46,
+      "decode_tps": 34.19,
+      "content": "Based on the two images:\n\n* **Image 1:** Red circle\n* **Image 2:** Blue square"
+    },
+    "vision_512x256_stripes": {
+      "pass": true,
+      "ttft_s": 0.393,
+      "decode_tps": 40.1,
+      "content": "The three horizontal stripes in this image, from top to bottom, are:\n\n1. **Green** (top stripe)\n2. **Blue** (middle stripe)\n3. **Red** (bottom stripe)"
+    },
+    "niah_138k": {
+      "pass": true,
+      "prompt_tokens": 143550,
+      "completion_tokens": 104,
+      "ttft_s": 79.634,
+      "prefill_tps": 1802.6,
+      "decode_tps": 47.83,
+      "content": "ATLAS-8319-COBALT"
+    }
+  },
+  "prefill_sweep": [
+    {
+      "target_k": 4,
+      "prompt_tokens": 3947,
+      "ttft_s": 2.339,
+      "prefill_tps": 1687.6
+    },
+    {
+      "target_k": 16,
+      "prompt_tokens": 16043,
+      "ttft_s": 9.157,
+      "prefill_tps": 1752.1
+    },
+    {
+      "target_k": 32,
+      "prompt_tokens": 32305,
+      "ttft_s": 18.124,
+      "prefill_tps": 1782.4
+    },
+    {
+      "target_k": 64,
+      "prompt_tokens": 65063,
+      "ttft_s": 35.87,
+      "prefill_tps": 1813.9
+    },
+    {
+      "target_k": 128,
+      "prompt_tokens": 130604,
+      "ttft_s": 72.11,
+      "prefill_tps": 1811.2
+    }
+  ],
+  "concurrency_sweep": [
+    {
+      "concurrency": 1,
+      "total_completion_tokens": 512,
+      "wall_s": 18.774,
+      "agg_tok_s": 27.27,
+      "mean_stream_tok_s": 27.55,
+      "mean_ttft_s": 0.225
+    },
+    {
+      "concurrency": 2,
+      "total_completion_tokens": 1024,
+      "wall_s": 25.947,
+      "agg_tok_s": 39.46,
+      "mean_stream_tok_s": 20.52,
+      "mean_ttft_s": 0.334
+    },
+    {
+      "concurrency": 4,
+      "total_completion_tokens": 2048,
+      "wall_s": 35.381,
+      "agg_tok_s": 57.88,
+      "mean_stream_tok_s": 15.41,
+      "mean_ttft_s": 0.693
+    },
+    {
+      "concurrency": 8,
+      "total_completion_tokens": 4096,
+      "wall_s": 68.992,
+      "agg_tok_s": 59.37,
+      "mean_stream_tok_s": 15.54,
+      "mean_ttft_s": 17.921
+    }
+  ]
+}

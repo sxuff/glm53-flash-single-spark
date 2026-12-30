@@ -1,0 +1,395 @@
+diff --git a/flashinfer/experimental/b12x/moe/_shared/p8/options.py b/flashinfer/experimental/b12x/moe/_shared/p8/options.py
+index 0fe0ec96..1a153af2 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/options.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/options.py
+@@ -34,6 +34,7 @@ __all__ = [
+     "P8RuntimeOptions",
+     "GLM53_SERVING_OPTIONS",
+     "GLM53_PER_EXPERT_SERVING_OPTIONS",
++    "GLM53_PER_EXPERT_TP1_SERVING_OPTIONS",
+ ]
+ 
+ #: Supported ``down_remainder`` modes: ``"none"`` (disabled), ``"dx2"``
+@@ -126,3 +127,10 @@ GLM53_PER_EXPERT_SERVING_OPTIONS = replace(
+     compact_scale_storage=True,
+     compact_input_storage=True,
+ )
++
++#: Single-GPU TP1 serving configuration for four-rate per-expert TrellisMX releases:
++#: keeps CSF scales inline in GPU memory (~14 GiB less VRAM than expanded UE8M0 planes).
++GLM53_PER_EXPERT_TP1_SERVING_OPTIONS = replace(
++    GLM53_PER_EXPERT_SERVING_OPTIONS,
++    csf_inline_scales=True,
++)
+diff --git a/flashinfer/experimental/b12x/moe/_shared/p8/rates.py b/flashinfer/experimental/b12x/moe/_shared/p8/rates.py
+index 9da2f063..35bfc242 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/rates.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/rates.py
+@@ -159,6 +159,82 @@ def _validate_row_base_csf_inputs(
+     return packed_cols
+ 
+ 
++def encode_row_base_csf_plane(
++    plane: torch.Tensor,
++    *,
++    preset_row_base: torch.Tensor | None = None,
++    chunk_rows: int = 65536,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Encode a uint8 UE8M0 plane into lossless row-base + 1-bit delta + uint32 exceptions.
++
++    Implements the exact inverse of :func:`decode_row_base_csf_plane`
++    (``ue8m0-row-base-offset1-u32-exceptions.v1``).
++    """
++    if plane.dtype != torch.uint8 or plane.ndim < 2:
++        raise ValueError(f"row-base CSF encode expects >=2D uint8 tensor; got {plane.dtype} {tuple(plane.shape)}")
++    cols = int(plane.shape[-1])
++    rows = math.prod(int(d) for d in plane.shape[:-1])
++    packed_cols = (cols + 7) // 8
++    flat = plane.detach().cpu().contiguous().reshape(rows, cols)
++    preset = None
++    if preset_row_base is not None:
++        preset = preset_row_base.detach().cpu().contiguous().reshape(rows).to(torch.int16).clamp(0, 254)
++
++    row_base_out = torch.empty((rows,), dtype=torch.uint8)
++    bitplane_out = torch.empty((rows, packed_cols), dtype=torch.uint8)
++    exc_chunks: list[torch.Tensor] = []
++    idx_chunks: list[torch.Tensor] = []
++    shifts = torch.arange(8, dtype=torch.uint8)
++    pad_cols = packed_cols * 8 - cols
++    step = max(1, int(chunk_rows))
++
++    for r0 in range(0, rows, step):
++        r1 = min(rows, r0 + step)
++        u = flat[r0:r1].to(torch.int16)
++        rc = r1 - r0
++        if preset is not None:
++            best_b = preset[r0:r1]
++        else:
++            q25 = u.kthvalue(max(1, cols // 4), dim=1).values
++            med = u.kthvalue(max(1, (cols + 1) // 2), dim=1).values
++            q75 = u.kthvalue(max(1, (3 * cols) // 4), dim=1).values
++            lo = u.amin(dim=1)
++            cands = torch.stack(
++                (med, med - 1, q25, q25 - 1, q75 - 1, lo), dim=0
++            ).clamp(0, 254)
++            best_cov = torch.full((rc,), -1, dtype=torch.int32)
++            best_b = torch.zeros((rc,), dtype=torch.int16)
++            for ci in range(cands.shape[0]):
++                b = cands[ci]
++                d = u - b.unsqueeze(1)
++                cov = ((d == 0) | (d == 1)).sum(dim=1, dtype=torch.int32)
++                better = cov > best_cov
++                best_cov = torch.where(better, cov, best_cov)
++                best_b = torch.where(better, b, best_b)
++
++        diff = u - best_b.unsqueeze(1)
++        bits = (diff == 1).to(torch.uint8)
++        if pad_cols:
++            bits = torch.nn.functional.pad(bits, (0, pad_cols))
++        bp = (bits.reshape(rc, packed_cols, 8) << shifts).sum(dim=-1, dtype=torch.uint8)
++        row_base_out[r0:r1] = best_b.to(torch.uint8)
++        bitplane_out[r0:r1] = bp
++
++        is_exc = (diff != 0) & (diff != 1)
++        local_idx = torch.nonzero(is_exc.reshape(-1), as_tuple=False).squeeze(1)
++        if local_idx.numel():
++            exc_chunks.append(flat[r0:r1].reshape(-1)[local_idx].contiguous())
++            idx_chunks.append((local_idx + r0 * cols).to(torch.uint32).contiguous())
++
++    if exc_chunks:
++        exceptions = torch.cat(exc_chunks, dim=0).contiguous()
++        exc_index = torch.cat(idx_chunks, dim=0).contiguous()
++    else:
++        exceptions = torch.empty((0,), dtype=torch.uint8)
++        exc_index = torch.empty((0,), dtype=torch.uint32)
++    return row_base_out, bitplane_out, exceptions, exc_index
++
++
+ def decode_row_base_csf_plane(
+     row_base: torch.Tensor,
+     bitplane: torch.Tensor,
+diff --git a/flashinfer/experimental/b12x/moe/_shared/p8/tp2_merge.py b/flashinfer/experimental/b12x/moe/_shared/p8/tp2_merge.py
+index d3b01e64..11f52c88 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/p8/tp2_merge.py
++++ b/flashinfer/experimental/b12x/moe/_shared/p8/tp2_merge.py
+@@ -32,11 +32,13 @@ from .rates import (
+     RATE_CODE,
+     RATE_TILE_U32,
+     decode_row_base_csf_plane,
++    encode_row_base_csf_plane,
+     normalize_rate_set,
+ )
+ 
+ __all__ = [
+     "merge_tp4_pair_to_tp2",
++    "merge_tp4_quad_to_tp1",
+     "merge_tp4_pair_tensors",
+     "merge_tp4_pair_to_safetensors",
+     "open_tp2_pair",
+@@ -571,3 +573,231 @@ def merge_tp4_pair_to_safetensors(
+         metadata = dict(src.metadata() or {})
+     save_file(tensors, str(out), metadata=metadata)
+     return metadata
++
++
++def merge_tp4_quad_to_tp1(
++    tensors_list: tuple[Mapping[str, torch.Tensor], ...] | list[Mapping[str, torch.Tensor]],
++    metas_list: tuple[Mapping[str, str], ...] | list[Mapping[str, str]],
++    *,
++    layer: int,
++    preserve_csf: bool = True,
++    verify_input_sha256: bool = True,
++) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
++    """Merge all four contiguous TP4 sidecars ``(0, 1, 2, 3)`` into one lossless TP1 payload.
++
++    All replicated tensors and rate-assignment tables are verified byte-identical across all
++    four source ranks before concatenating intermediate scales, trellis streams, and UE8M0
++    weight scales along the intermediate axis. When ``preserve_csf=True``, the merged UE8M0
++    planes are re-encoded bit-exactly into ``ue8m0-row-base-offset1-u32-exceptions.v1`` so
++    ``csf_inline_scales=True`` runs with zero scale-expansion overhead on single-GPU SM121.
++    """
++    layer = int(layer)
++    if len(tensors_list) != 4 or len(metas_list) != 4:
++        raise ValueError(f"TP4->TP1 merge requires exactly 4 sidecars; got {len(tensors_list)}")
++
++    for expected_rank, meta in enumerate(metas_list):
++        tp_text = meta.get("tp_size", meta.get("world_size"))
++        if tp_text != "4":
++            raise RuntimeError(
++                f"TP4->TP1 merge requires TP4 source metadata for rank {expected_rank}; got {tp_text!r}"
++            )
++        if meta.get("layer") != str(layer):
++            raise RuntimeError(
++                f"TP4->TP1 merge layer mismatch for rank {expected_rank}: "
++                f"expected {layer}, got {meta.get('layer')!r}"
++            )
++        if meta.get("rank") != str(expected_rank):
++            raise RuntimeError(
++                f"TP4->TP1 merge rank mismatch: expected {expected_rank}, got {meta.get('rank')!r}"
++            )
++
++    meta0 = metas_list[0]
++    t0 = tensors_list[0]
++    for key in _SHARED_METADATA_KEYS:
++        if any(key in m for m in metas_list):
++            v0 = meta0.get(key)
++            for r in range(1, 4):
++                if metas_list[r].get(key) != v0:
++                    raise RuntimeError(
++                        f"TP4->TP1 merge metadata mismatch on {key!r} (rank 0 vs {r}): "
++                        f"{v0!r} != {metas_list[r].get(key)!r}"
++                    )
++
++    schema = meta0.get("schema", "")
++    per_expert = schema in PER_EXPERT_SCHEMAS
++    if not per_expert:
++        raise RuntimeError(f"TP4->TP1 merge currently supports per-expert schemas; got {schema!r}")
++
++    for name in _REPLICATED_TENSORS:
++        present = [name in t for t in tensors_list]
++        if any(present) and not all(present):
++            raise RuntimeError(f"TP4->TP1 quad disagrees on presence of {name!r}")
++        if not present[0]:
++            continue
++        ref = t0[name].detach().cpu().contiguous()
++        if verify_input_sha256:
++            exp0 = meta0.get(f"sha256_{name}")
++            if exp0 is not None and tensor_sha256(ref) != exp0:
++                raise RuntimeError(f"TP4 source hash mismatch for {name!r} on rank 0")
++        for r in range(1, 4):
++            tr = tensors_list[r][name].detach().cpu().contiguous()
++            if tr.dtype != ref.dtype or tr.shape != ref.shape or not torch.equal(ref, tr):
++                raise RuntimeError(f"replicated tensor {name!r} differs across TP4 rank {r}")
++
++    gate_up_suh = t0["gate_up_suh_fp16"].detach().cpu().contiguous()
++    down_svh = t0["down_svh_fp16"].detach().cpu().contiguous()
++    hidden = int(gate_up_suh.shape[0])
++    if tuple(down_svh.shape) != (hidden,):
++        raise RuntimeError(f"down_svh_fp16 shape {tuple(down_svh.shape)} disagrees with hidden={hidden}")
++
++    inters = []
++    for r in range(4):
++        ir = tensors_list[r]["intermediate_scales_fp16"].detach().cpu().contiguous()
++        if ir.dtype != torch.float16 or ir.ndim != 2 or ir.shape[1] % 3 != 0:
++            raise RuntimeError(f"invalid intermediate_scales_fp16 on rank {r}: {ir.dtype} {tuple(ir.shape)}")
++        if r > 0 and ir.shape != inters[0].shape:
++            raise RuntimeError(f"intermediate_scales_fp16 shape mismatch on rank {r}")
++        if verify_input_sha256:
++            exp = metas_list[r].get("sha256_intermediate_scales_fp16")
++            if exp is not None and tensor_sha256(ir) != exp:
++                raise RuntimeError(f"TP4 source hash mismatch for intermediate_scales_fp16 on rank {r}")
++        inters.append(ir)
++
++    experts = int(inters[0].shape[0])
++    local_tp4 = int(inters[0].shape[1]) // 3
++    if local_tp4 % 32 != 0:
++        raise RuntimeError(f"TP4 local intermediate {local_tp4} must be divisible by 32")
++    local_tp1 = 4 * local_tp4
++
++    merged_intermediate = (
++        torch.cat([ir.reshape(experts, 3, local_tp4) for ir in inters], dim=2)
++        .reshape(experts, 3 * local_tp1)
++        .contiguous()
++    )
++    del inters
++
++    w13_parts = []
++    w2_parts = []
++    w13_preset_bases = []
++    has_w13_csf_base = all("w13_scale_csf_base" in t for t in tensors_list)
++    for r in range(4):
++        w13_sr, w2_sr = _expand_rank_scales(
++            tensors_list[r],
++            metas_list[r],
++            experts=experts,
++            hidden=hidden,
++            local=local_tp4,
++            verify_sha256=verify_input_sha256,
++        )
++        w13_parts.append(w13_sr.reshape(experts, 2, local_tp4, hidden // 32))
++        w2_parts.append(w2_sr)
++        if has_w13_csf_base:
++            w13_preset_bases.append(
++                tensors_list[r]["w13_scale_csf_base"].detach().cpu().contiguous().reshape(experts, 2, local_tp4)
++            )
++    merged_w13_scale = torch.cat(w13_parts, dim=2).reshape(experts, 2 * local_tp1, hidden // 32).contiguous()
++    merged_w2_scale = torch.cat(w2_parts, dim=2).contiguous()
++    del w13_parts, w2_parts
++
++    w13_scale_sha = tensor_sha256(merged_w13_scale)
++    w2_scale_sha = tensor_sha256(merged_w2_scale)
++
++    merged_tensors: dict[str, torch.Tensor] = {
++        "gate_up_suh_fp16": gate_up_suh,
++        "intermediate_scales_fp16": merged_intermediate,
++        "down_svh_fp16": down_svh,
++    }
++    if preserve_csf:
++        w13_rb_preset = (
++            torch.cat(w13_preset_bases, dim=2).reshape(-1).contiguous()
++            if w13_preset_bases
++            else None
++        )
++        del w13_preset_bases
++        rb13, bp13, ex13, idx13 = encode_row_base_csf_plane(merged_w13_scale, preset_row_base=w13_rb_preset)
++        del w13_rb_preset, merged_w13_scale
++        rb2, bp2, ex2, idx2 = encode_row_base_csf_plane(merged_w2_scale)
++        del merged_w2_scale
++        merged_tensors.update(
++            {
++                "w13_scale_csf_base": rb13,
++                "w13_scale_csf_bitplane": bp13,
++                "w13_scale_csf_exceptions": ex13,
++                "w13_scale_csf_exc_index": idx13,
++                "w2_scale_csf_base": rb2,
++                "w2_scale_csf_bitplane": bp2,
++                "w2_scale_csf_exceptions": ex2,
++                "w2_scale_csf_exc_index": idx2,
++            }
++        )
++    else:
++        merged_tensors["w13_scale_ue8m0"] = merged_w13_scale
++        merged_tensors["w2_scale_ue8m0"] = merged_w2_scale
++
++    if "coupled_sign_draw_u8" in t0:
++        merged_tensors["coupled_sign_draw_u8"] = t0["coupled_sign_draw_u8"].detach().cpu().contiguous()
++
++    hidden_tiles = hidden // 16
++    local_tiles_tp4 = local_tp4 // 16
++    expert_rate_u8 = t0["expert_rate_u8"].detach().cpu().contiguous()
++    expert_slot_u16 = t0["expert_slot_u16"].detach().cpu().contiguous()
++    merged_tensors["expert_rate_u8"] = expert_rate_u8
++    merged_tensors["expert_slot_u16"] = expert_slot_u16
++    rate_set = normalize_rate_set(meta0.get("rate_set", ""))
++    for rate in rate_set:
++        count = int((expert_rate_u8 == RATE_CODE[rate]).sum().item())
++        w13_key = f"w13_trellis_{rate}"
++        w2_key = f"w2_trellis_{rate}"
++        if count == 0:
++            if any(w13_key in t or w2_key in t for t in tensors_list):
++                raise RuntimeError(f"empty rate bank {rate!r} carries trellis tensors")
++            continue
++        words = 2 * RATE_TILE_U32[rate]
++        expected_w13 = (2, count, hidden_tiles, local_tiles_tp4, words)
++        expected_w2 = (count, local_tiles_tp4, hidden_tiles, words)
++        w13_list = []
++        w2_list = []
++        for r in range(4):
++            w13_r = tensors_list[r][w13_key].detach().cpu().contiguous()
++            w2_r = tensors_list[r][w2_key].detach().cpu().contiguous()
++            if w13_r.dtype != torch.int16 or tuple(w13_r.shape) != expected_w13:
++                raise RuntimeError(f"unexpected {w13_key}[{r}]: {w13_r.dtype} {tuple(w13_r.shape)}")
++            if w2_r.dtype != torch.int16 or tuple(w2_r.shape) != expected_w2:
++                raise RuntimeError(f"unexpected {w2_key}[{r}]: {w2_r.dtype} {tuple(w2_r.shape)}")
++            if verify_input_sha256:
++                for key, tensor in ((w13_key, w13_r), (w2_key, w2_r)):
++                    exp_h = metas_list[r].get(f"sha256_{key}")
++                    if exp_h is not None and tensor_sha256(tensor) != exp_h:
++                        raise RuntimeError(f"TP4 source hash mismatch for {key!r} on rank {r}")
++            w13_list.append(w13_r)
++            w2_list.append(w2_r)
++        merged_tensors[w13_key] = torch.cat(w13_list, dim=3).contiguous()
++        merged_tensors[w2_key] = torch.cat(w2_list, dim=1).contiguous()
++        del w13_list, w2_list
++
++    merged_meta: dict[str, str] = {}
++    for key, value in meta0.items():
++        if key.startswith("sha256_") or key in ("csf_encoding",):
++            continue
++        merged_meta[key] = str(value)
++
++    merged_meta["tp_size"] = "1"
++    merged_meta["world_size"] = "1"
++    merged_meta["rank"] = "0"
++    merged_meta["local_intermediate_size"] = str(local_tp1)
++    if "local_atom_begin" in merged_meta:
++        merged_meta["local_atom_begin"] = "0"
++    if preserve_csf:
++        merged_meta["scale_storage"] = "csf"
++        merged_meta["csf_encoding"] = "ue8m0-row-base-offset1-u32-exceptions.v1"
++        merged_meta["sha256_w13_scale_ue8m0"] = w13_scale_sha
++        merged_meta["sha256_w2_scale_ue8m0"] = w2_scale_sha
++    else:
++        merged_meta["scale_storage"] = "ue8m0"
++    if "weight_payload_bits" in meta0:
++        merged_meta["weight_payload_bits"] = str(int(meta0["weight_payload_bits"]) * 4)
++
++    for name, tensor in merged_tensors.items():
++        merged_meta[f"sha256_{name}"] = tensor_sha256(tensor)
++
++    return merged_tensors, merged_meta
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/trellismx_p8_runtime.py b/flashinfer/experimental/b12x/moe/fused_moe/trellismx_p8_runtime.py
+index 0d13160b..ecd44a0d 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/trellismx_p8_runtime.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/trellismx_p8_runtime.py
+@@ -42,6 +42,7 @@ from pathlib import Path
+ from b12x.moe._shared.p8.options import (
+     DOWN_REMAINDER_MODES,
+     GLM53_PER_EXPERT_SERVING_OPTIONS,
++    GLM53_PER_EXPERT_TP1_SERVING_OPTIONS,
+     GLM53_SERVING_OPTIONS,
+     P8RuntimeOptions,
+ )
+@@ -56,12 +57,14 @@ from b12x.moe._shared.p8.tp2_merge import (
+     merge_tp4_pair_tensors,
+     merge_tp4_pair_to_safetensors,
+     merge_tp4_pair_to_tp2,
++    merge_tp4_quad_to_tp1,
+     open_tp2_pair,
+ )
+ 
+ __all__ = [
+     "DOWN_REMAINDER_MODES",
+     "GLM53_PER_EXPERT_SERVING_OPTIONS",
++    "GLM53_PER_EXPERT_TP1_SERVING_OPTIONS",
+     "IN_TREE_P8_PACKAGE",
+     "IN_TREE_P8_UPSTREAM",
+     "P8_PROGRAM_FACTORY",
+@@ -75,6 +78,7 @@ __all__ = [
+     "merge_tp4_pair_tensors",
+     "merge_tp4_pair_to_safetensors",
+     "merge_tp4_pair_to_tp2",
++    "merge_tp4_quad_to_tp1",
+     "open_tp2_pair",
+ ]
+ 

@@ -1,0 +1,7 @@
+{
+  "samples": 497,
+  "min_mem_available_mib": 5005,
+  "max_swap_used_mib": 0,
+  "max_gpu_temp_c": 86,
+  "max_gpu_power_w": 93.41
+}

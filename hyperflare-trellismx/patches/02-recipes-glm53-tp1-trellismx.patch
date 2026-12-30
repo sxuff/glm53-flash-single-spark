@@ -1,0 +1,372 @@
+diff --git a/hyperflare_recipes/recipes/glm53/bootstrap.py b/hyperflare_recipes/recipes/glm53/bootstrap.py
+index e2ba080..58947cb 100644
+--- a/hyperflare_recipes/recipes/glm53/bootstrap.py
++++ b/hyperflare_recipes/recipes/glm53/bootstrap.py
+@@ -536,7 +536,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+         from .trellismx import p8_settings
+ 
+         # Resolving b12x's in-tree P8 backend here fails before loading when this b12x lacks it.
+-        p8_config = p8_settings(per_expert=release.per_expert)
++        p8_config = p8_settings(per_expert=release.per_expert, world_size=shard.world_size)
+         provenance = (
+             f"TrellisMX release {release.manifest_sha256[:12]}"
+             f" · carrier {release.carrier_repository}@{release.carrier_revision[:12]}"
+@@ -767,6 +767,16 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+             state_pool=pool.backing, memory_capacity=pool.memory_capacity, sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+             submission_sequence=sequence, **completion.buffers())
+         tiered.register_buffers(buffers)
++        from contextlib import nullcontext as _nullcontext
++        _tight_tp1_scratch = (
++            core_storage is not None
++            and torch.cuda.get_device_properties(device).is_integrated
++            and getattr(torch.cuda.get_device_properties(device), "total_memory", 0) > (64 << 30)
++            and release is not None
++            and shard.world_size == 1
++        )
++        vision_scratch_pool = core_storage.scratch_pool() if (_tight_tp1_scratch and weights.vision is not None) else None
++        prefill_scratch_pool = core_storage.scratch_pool() if _tight_tp1_scratch else None
+         vision_state = vision_inputs = vision_prefill = vision_storage = None
+         vision_owners = []
+         if weights.vision is not None:
+@@ -774,7 +784,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+             vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+             vision_state = VisionState(inputs, vision_prefill, requests, image_token=154854,
+                 features=FEATURES, hidden=4096, image_slots=config.image_concurrency)
+-            vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
++            with (vision_scratch_pool if vision_scratch_pool is not None else _nullcontext()):
++                vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
+             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+         context = None
+@@ -808,9 +819,10 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+         shards = None if context is None else context.shards
+         remote = context is not None and context.remote
+         examples = {}
+-        prefill_storage = DecoderScratch.allocate(config.prefill_chunk_size, blocks, "prefill", device,
+-            shard=shard, sample_rows=1, context_ranks=context_ranks, remote=remote,
+-            gather_context=tune_context or config.row_shard_attention, examples=examples)
++        with (prefill_scratch_pool if prefill_scratch_pool is not None else _nullcontext()):
++            prefill_storage = DecoderScratch.allocate(config.prefill_chunk_size, blocks, "prefill", device,
++                shard=shard, sample_rows=1, context_ranks=context_ranks, remote=remote,
++                gather_context=tune_context or config.row_shard_attention, examples=examples)
+         decode_rows = max(config.request_capacity,
+                           max((b * w for b, w in config.speculative_shapes), default=1) if config.mtp else 1)
+         logit_rows = (0 if config.mtp_only else config.request_capacity) if use_vp_sampling else None
+@@ -1001,8 +1013,36 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+         speculation.release_examples()
+     torch.cuda.empty_cache()
+     memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
++    from contextlib import ExitStack, contextmanager
++    from ignition.preparation import host_memory as _host_memory
++    from ignition.preparation.compile_pool import worker_device_bytes_override
++    from ignition.preparation.host_memory import release_unused, tuning_growth_bytes_override
++
++    @contextmanager
++    def _tight_integrated_scope():
++        props = torch.cuda.get_device_properties(device)
++        if not (
++            props.is_integrated
++            and getattr(props, "total_memory", 0) > (64 << 30)
++            and release is not None
++            and shard.world_size == 1
++        ):
++            yield
++            return
++        prev_headroom = _host_memory._HEADROOM_BYTES
++        release_unused()
++        torch.cuda.empty_cache()
++        _host_memory._HEADROOM_BYTES = min(prev_headroom, 1 << 30)
++        try:
++            with ExitStack() as stack:
++                stack.enter_context(tuning_growth_bytes_override(0))
++                stack.enter_context(worker_device_bytes_override(256 << 20))
++                yield
++        finally:
++            _host_memory._HEADROOM_BYTES = prev_headroom
++
+     transient_tune = transient_storage_context(core_storage)
+-    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
++    with _tight_integrated_scope(), phase(progress, "Prepare and tune kernels") as stage, transient_tune:
+         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+     torch.cuda.empty_cache()
+     if context is not None and context.selection_tuning is not None:
+@@ -1018,7 +1058,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+     )
+ 
+     if config.compile_decoder and has_shared_expert_schedule_targets(session):
+-        with phase(progress, "Tune shared-expert overlap"), (
++        with _tight_integrated_scope(), phase(progress, "Tune shared-expert overlap"), (
+                 transient_storage_context(core_storage)):
+             tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+                 session, coordinator=coordinator, cache_root=config.kernel_cache,
+@@ -1088,6 +1128,10 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+     shared_pages = []
+ 
+     def materialize_cache():
++        if vision_scratch_pool is not None:
++            vision_scratch_pool.materialize()
++        if prefill_scratch_pool is not None:
++            prefill_scratch_pool.materialize()
+         with phase(progress, "Allocate KV cache") as stage:
+             if core_storage is not None:
+                 core_storage.grow("KV_PAGES", pages)
+@@ -1109,12 +1153,23 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+ 
+     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
+ 
+-    graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
+-        stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
+-        compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
+-        retain_graphs=config.retain_graphs, materialize=materialize_cache, warmup_storage=core_storage,
+-        compile_options=pdl_compile_options(device),
+-        compile_kinds=_COMPILED_KINDS, retain_forwards=True)
++    if vision_scratch_pool is not None:
++        vision_scratch_pool.release_backing()
++    if prefill_scratch_pool is not None:
++        prefill_scratch_pool.release_backing()
++    try:
++        with _tight_integrated_scope():
++            graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
++                stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
++                compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
++                retain_graphs=config.retain_graphs, materialize=materialize_cache, warmup_storage=core_storage,
++                compile_options=pdl_compile_options(device),
++                compile_kinds=_COMPILED_KINDS, retain_forwards=True)
++    finally:
++        if vision_scratch_pool is not None and vision_scratch_pool.unbacked:
++            vision_scratch_pool.materialize()
++        if prefill_scratch_pool is not None and prefill_scratch_pool.unbacked:
++            prefill_scratch_pool.materialize()
+     tiered_export = tiered.export_kwargs(
+         stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+         serving_graph_names=tuple(graphs.keys()),
+@@ -1191,7 +1246,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
+         inputs, admission, commands, arena, forwards, decoders, decoder_storage, prefill_storage, scratch,
+         metadata, compiled, stream, graph_pool, session, collective, prefill_collective, vocabulary_collective,
+         hidden_gather_collective, result_collective, shortlist_gather_collective, coordinator, speculation,
+-        context, vision_state, vision_inputs, vision_prefill, vision_storage, vision_owners, *tiered.resources())
++        context, vision_state, vision_inputs, vision_prefill, vision_storage, vision_owners, vision_scratch_pool, prefill_scratch_pool, *tiered.resources())
+     rebuild_source = {'weights': weights, 'draft': draft_weights, 'draft_head': draft_head} if has_dflash else weights
+     rebuild_components = {
+         'tree.model.language_model.embed_tokens': 'embedding',
+diff --git a/hyperflare_recipes/recipes/glm53/recipe.py b/hyperflare_recipes/recipes/glm53/recipe.py
+index 87afdcc..98de75e 100644
+--- a/hyperflare_recipes/recipes/glm53/recipe.py
++++ b/hyperflare_recipes/recipes/glm53/recipe.py
+@@ -253,12 +253,26 @@ class Glm53Parameters(RecipeParameters):
+             # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
+             embedding_bytes = _VOCAB_SIZE * _HIDDEN_SIZE * 2
+             weights_bytes += embedding_bytes - embedding_bytes // context.world_size
++        if (
++            context.checkpoint is not None
++            and getattr(context.checkpoint, "overlay", None) is TRELLISMX_PER_EXPERT_OVERLAY
++        ):
++            if context.world_size == 1:
++                # TP1 runs csf_inline_scales=True so CSF scale planes stay compressed (~16.6 GiB saved).
++                weights_bytes = max(0, weights_bytes - context.checkpoint.expansion_bytes)
++            if self.online_mxfp8.enabled:
++                # Online MXFP8 halves the 14.375 GiB BF16 attention/KDA/shared/dense projections (~7 GiB saved).
++                per_rank_saved = 7_400_000_000 // max(1, context.world_size or 1)
++                weights_bytes = max(0, weights_bytes - per_rank_saved)
+         if (
+             self.draft_quantization.draft_head_quantization == "nvfp4"
+             and self.speculation is not None
+             and self.speculation.draft_tokens > 0
+             and context.checkpoint is not None
+-            and context.checkpoint.expansion_bytes == 0
++            and (
++                context.checkpoint.expansion_bytes == 0
++                or (context.world_size == 1 and getattr(context.checkpoint, "overlay", None) is TRELLISMX_PER_EXPERT_OVERLAY)
++            )
+             and context.world_size is not None
+         ):
+             weights_bytes += _nvfp4_draft_head_bytes(context.world_size)
+@@ -416,8 +430,8 @@ _TRELLISMX_PER_EXPERT_CHECKPOINT = Checkpoint(
+     device_bytes=_TRELLISMX_V2_BYTES.total,
+     expansion_bytes=17_826_328_030,
+     draft_bytes=0,
+-    ranks={2: _RANKS[2], 4: _RANKS[4]},
+-    plain_ranks={2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
++    ranks={1: _RANKS[1], 2: _RANKS[2], 4: _RANKS[4]},
++    plain_ranks={1: _PLAIN_RANKS[1], 2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
+     overlay=TRELLISMX_PER_EXPERT_OVERLAY,
+ )
+ 
+diff --git a/hyperflare_recipes/recipes/glm53/trellismx.py b/hyperflare_recipes/recipes/glm53/trellismx.py
+index fcaa113..fed7459 100644
+--- a/hyperflare_recipes/recipes/glm53/trellismx.py
++++ b/hyperflare_recipes/recipes/glm53/trellismx.py
+@@ -192,7 +192,7 @@ class TrellisMxRelease:
+     def runtime_world_sizes(self) -> tuple[int, ...]:
+         """Tensor-parallel world sizes that can load this release at preparation time."""
+         if self.per_expert and self.world_size == 4:
+-            return (2, 4)
++            return (1, 2, 4)
+         return (self.world_size,)
+ 
+     @cached_property
+@@ -688,6 +688,11 @@ def _read_verified(entry: TrellisMxSidecar) -> bytearray:
+                     break
+                 bytes_read += chunk
+             extra = fh.read(1) if bytes_read == entry.bytes else b""
++            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
++                try:
++                    os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
++                except OSError:
++                    pass
+     except OSError as error:
+         raise ValueError(f"trellismx sidecar {entry.path} is unreadable: {error}") from error
+     if bytes_read != entry.bytes or extra:
+@@ -803,6 +808,21 @@ def _merge_tp4_pair(
+     return merge_tp4_pair_to_tp2(tensors_a, meta_a, tensors_b, meta_b, layer=layer, tp2_rank=tp2_rank)
+ 
+ 
++def _merge_tp4_quad(
++    tensors_list: list[dict[str, "torch.Tensor"]],
++    metas_list: list[dict[str, str]],
++    *,
++    layer: int,
++    preserve_csf: bool = True,
++) -> tuple[dict[str, "torch.Tensor"], dict[str, str]]:
++    """Merge all four TP4 sidecars (0, 1, 2, 3) into one lossless TP1 rank payload."""
++    from b12x.moe._shared.p8.tp2_merge import merge_tp4_quad_to_tp1
++
++    return merge_tp4_quad_to_tp1(
++        tensors_list, metas_list, layer=layer, preserve_csf=preserve_csf
++    )
++
++
+ def load_trellis_experts(release: TrellisMxRelease, *, layer: int, rank: int, world_size: int,
+                          hidden_size: int, global_intermediate_size: int, num_experts: int, top_k: int,
+                          swiglu_limit: float, device, params_dtype) -> "PreparedExperts":
+@@ -839,7 +859,52 @@ def load_trellis_experts(release: TrellisMxRelease, *, layer: int, rank: int, wo
+                          f" {release.local_intermediate_size(world_size)}")
+     if layer not in release.layers:
+         raise ValueError(f"trellismx release {release.root} has no sidecar for layer {layer}")
+-    if release.per_expert and release.world_size == 4 and world_size == 2:
++    if release.per_expert and release.world_size == 4 and world_size == 1:
++        from contextlib import nullcontext
++        from ignition.preparation.persistent import active_core_storage
++
++        tensors_list = []
++        metas_list = []
++        entry = None
++        for src_rank in range(4):
++            e_r, m_r, a_r = _verified_sidecar(release, layer, src_rank)
++            if src_rank == 0:
++                entry = e_r
++            tensors_list.append({name: torch.from_numpy(arr) for name, arr in a_r.items()})
++            metas_list.append(m_r)
++            del a_r
++        use_csf = bool(_resolve_p8_serving_options(per_expert=True, world_size=1).csf_inline_scales)
++        merged_tensors, metadata = _merge_tp4_quad(
++            tensors_list, metas_list, layer=layer, preserve_csf=use_csf
++        )
++        del tensors_list, metas_list
++        cs = active_core_storage() if torch.device(device).type == "cuda" else None
++        layer_ctx = cs.transient() if (cs is not None and not getattr(cs, "_retention_scope", False)) else nullcontext()
++        with layer_ctx:
++            payload = {name: tensor.to(device) for name, tensor in merged_tensors.items()}
++            if torch.device(device).type == "cuda":
++                torch.cuda.synchronize(device)
++            del merged_tensors
++            prepared = prepare_trellismx_experts(
++                payload,
++                prepared_metadata(metadata, global_intermediate_size=global_intermediate_size, world_size=world_size),
++                num_experts=num_experts, hidden_size=hidden_size, intermediate_size=local, top_k=top_k,
++                device=torch.device(device))
++            for name, expected in (("num_experts", num_experts), ("hidden_size", hidden_size),
++                                   ("intermediate_size", local)):
++                if getattr(prepared, name, None) != expected:
++                    raise ValueError(f"prepared trellismx experts report {name}"
++                                     f" {getattr(prepared, name, None)!r}, expected {expected}")
++            if torch.device(device).type == "cuda":
++                attached = attach_p8_runtime(prepared, release, entry, metadata, payload, layer=layer, rank=rank,
++                                             world_size=world_size, local_intermediate_size=local, device=device)
++                del prepared, payload
++            else:
++                attached = prepared
++        if torch.device(device).type == "cuda":
++            torch.cuda.empty_cache()
++        return attached
++    elif release.per_expert and release.world_size == 4 and world_size == 2:
+         entry_a, meta_a, arrays_a = _verified_sidecar(release, layer, 2 * rank)
+         _, meta_b, arrays_b = _verified_sidecar(release, layer, 2 * rank + 1)
+         tensors_a = {name: torch.from_numpy(array) for name, array in arrays_a.items()}
+@@ -876,24 +941,35 @@ def load_trellis_experts(release: TrellisMxRelease, *, layer: int, rank: int, wo
+         attached = attach_p8_runtime(prepared, release, entry, metadata, payload, layer=layer, rank=rank,
+                                      world_size=world_size, local_intermediate_size=local, device=device)
+         del prepared, payload
++        if world_size == 1:
++            torch.cuda.empty_cache()
+         return attached
+     return prepared
+ 
+ 
+-def _p8_serving_options(*, per_expert: bool):
++def _p8_serving_options(*, per_expert: bool, world_size: int = 4):
+     from b12x.moe.fused_moe import trellismx_p8_runtime as p8_rt
+ 
+     if per_expert:
++        if world_size == 1 and os.environ.get("HYPERFLARE_GLM53_CSF_INLINE", "1") != "0":
++            return p8_rt.GLM53_PER_EXPERT_TP1_SERVING_OPTIONS
+         return p8_rt.GLM53_PER_EXPERT_SERVING_OPTIONS
+     return p8_rt.GLM53_SERVING_OPTIONS
+ 
+ 
+-def p8_settings(*, per_expert: bool = False) -> dict[str, dict]:
++def _resolve_p8_serving_options(*, per_expert: bool, world_size: int = 4):
++    try:
++        return _p8_serving_options(per_expert=per_expert, world_size=world_size)
++    except TypeError:
++        return _p8_serving_options(per_expert=per_expert)
++
++
++def p8_settings(*, per_expert: bool = False, world_size: int = 4) -> dict[str, dict]:
+     """The P8 settings preparation records for uniform K4 or four-rate per-expert serving."""
+     from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
+ 
+     backend = in_tree_p8_backend()
+-    opts = _p8_serving_options(per_expert=per_expert)
++    opts = _resolve_p8_serving_options(per_expert=per_expert, world_size=world_size)
+     return {"backend": {"package": backend.package, "identity": backend.identity, "upstream": backend.upstream},
+             "options": asdict(opts)}
+ 
+@@ -906,10 +982,23 @@ def p8_runtime(release: TrellisMxRelease, entry: TrellisMxSidecar, metadata: dic
+     from b12x.moe._shared.p8.p8_coupled_scales import SCALE_NAMES
+     from b12x.moe.fused_moe.trellismx_p8_runtime import P8NativeTPMoE, P8TensorSource
+ 
+-    cpu_names = (*SCALE_NAMES, "coupled_sign_draw_u8", "expert_rate_u8", "expert_slot_u16")
++    cpu_names = (
++        *SCALE_NAMES,
++        "coupled_sign_draw_u8",
++        "expert_rate_u8",
++        "expert_slot_u16",
++        "w13_scale_csf_base",
++        "w13_scale_csf_bitplane",
++        "w13_scale_csf_exceptions",
++        "w13_scale_csf_exc_index",
++        "w2_scale_csf_base",
++        "w2_scale_csf_bitplane",
++        "w2_scale_csf_exceptions",
++        "w2_scale_csf_exc_index",
++    )
+     tensors = {**payload, **{name: payload[name].cpu() for name in cpu_names if name in payload}}
+     is_per_expert = release.per_expert
+-    opts = _p8_serving_options(per_expert=is_per_expert)
++    opts = _resolve_p8_serving_options(per_expert=is_per_expert, world_size=world_size)
+     return P8NativeTPMoE(
+         P8TensorSource(tensors, metadata), device=torch.device(device), tp_rank=rank, world_size=world_size,
+         layer=layer, topk=TOP_K, hidden=HIDDEN_SIZE, intermediate=local_intermediate_size,
+@@ -923,7 +1012,10 @@ def attach_p8(prepared, runtime):
+     from b12x.moe.fused_moe.trellismx_p8 import attach_trellismx_p8_runtime
+     from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
+ 
+-    expected = _p8_serving_options(per_expert=bool(getattr(runtime, "per_expert_rates", False)))
++    expected = _resolve_p8_serving_options(
++        per_expert=bool(getattr(runtime, "per_expert_rates", False)),
++        world_size=int(getattr(runtime, "world_size", 4)),
++    )
+     if runtime.options != expected:
+         raise ValueError("the P8 runtime resolved a configuration other than b12x's GLM-5.3 Flash"
+                          f" serving one: {runtime.options!r}")
